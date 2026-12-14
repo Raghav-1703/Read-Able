@@ -307,6 +307,7 @@ export function loadUserSettings(userId?: number | string): UserSettings {
       goal: goalData,
     };
 
+    applyTheme(settings.appearance.theme);
     return settings;
   } catch {
     return {
@@ -344,12 +345,32 @@ export function saveUserSettings(settings: UserSettings, userId?: number | strin
       comfortableSpacing: settings.reading.comfortableSpacing,
     });
 
+    applyTheme(settings.appearance.theme);
     applyReducedMotion(settings.accessibility.reducedMotion);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent(SETTINGS_EVENT, { detail: settings }));
       window.dispatchEvent(new CustomEvent(GOAL_EVENT, { detail: settings.goal }));
     }
+  } catch {}
+}
+
+/**
+ * Applies the visual theme to the document element for consistent styling across
+ * the dashboard, reader, and application layout.
+ */
+export function applyTheme(theme: "light" | "dark"): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.setAttribute("data-theme", theme);
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  document.documentElement.classList.toggle("lowlight", theme === "dark");
+}
+
+// Automatically apply persisted theme upon initial script execution in browser
+if (typeof window !== "undefined") {
+  try {
+    const active = (localStorage.getItem("readable_theme") as "light" | "dark") || "light";
+    applyTheme(active);
   } catch {}
 }
 
@@ -510,7 +531,7 @@ export function subscribeToReadingStats(callback: (stats: ReadingStats) => void)
 // ---------------------------------------------------------------------------
 
 export function isSpeechSupported(): boolean {
-  return typeof window !== "undefined" && "speechSynthesis" in window;
+  return typeof window !== "undefined" && "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
 }
 
 export function getBrowserVoices(): SpeechSynthesisVoice[] {
@@ -518,14 +539,142 @@ export function getBrowserVoices(): SpeechSynthesisVoice[] {
   return window.speechSynthesis.getVoices();
 }
 
+/**
+ * Splits long text into ordered speech-friendly chunks so Web Speech API engines
+ * do not truncate or stall on long PDF pages.
+ */
+export function splitTextIntoSpeechChunks(text: string, maxChunkLength = 220): string[] {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxChunkLength) return [normalized];
+
+  const sentences = normalized.split(/(?<=[.!?])\s+/);
+  const chunks: string[] = [];
+  let current = "";
+
+  const pushOversizedSentence = (sentence: string) => {
+    const words = sentence.split(/\s+/);
+    let part = "";
+    for (const word of words) {
+      if (!part) {
+        if (word.length > maxChunkLength) {
+          for (let i = 0; i < word.length; i += maxChunkLength) {
+            chunks.push(word.slice(i, i + maxChunkLength));
+          }
+        } else {
+          part = word;
+        }
+      } else if (part.length + 1 + word.length <= maxChunkLength) {
+        part += " " + word;
+      } else {
+        chunks.push(part);
+        if (word.length > maxChunkLength) {
+          for (let i = 0; i < word.length; i += maxChunkLength) {
+            chunks.push(word.slice(i, i + maxChunkLength));
+          }
+          part = "";
+        } else {
+          part = word;
+        }
+      }
+    }
+    if (part) chunks.push(part);
+  };
+
+  for (const sentence of sentences) {
+    if (!sentence) continue;
+    if (sentence.length > maxChunkLength) {
+      if (current) {
+        chunks.push(current);
+        current = "";
+      }
+      pushOversizedSentence(sentence);
+    } else if (!current) {
+      current = sentence;
+    } else if (current.length + 1 + sentence.length <= maxChunkLength) {
+      current += " " + sentence;
+    } else {
+      chunks.push(current);
+      current = sentence;
+    }
+  }
+
+  if (current) chunks.push(current);
+  return chunks;
+}
+
 let activeUtterance: SpeechSynthesisUtterance | null = null;
+let playbackToken = 0;
+let activeChunks: string[] = [];
+let activeChunkIndex = 0;
+let activeSpeechOptions: Partial<ReadAloudSettings> | undefined;
+let activeOnEnd: (() => void) | undefined;
+let activeOnError: ((err: any) => void) | undefined;
 
 export function stopSpeech(): void {
+  playbackToken += 1;
+  activeUtterance = null;
+  activeChunks = [];
+  activeChunkIndex = 0;
+  activeOnEnd = undefined;
+  activeOnError = undefined;
   if (!isSpeechSupported()) return;
   try {
     window.speechSynthesis.cancel();
-    activeUtterance = null;
   } catch {}
+}
+
+function speakChunkAt(index: number, token: number): void {
+  if (!isSpeechSupported() || token !== playbackToken) return;
+  if (index >= activeChunks.length) {
+    activeUtterance = null;
+    const endCb = activeOnEnd;
+    activeChunks = [];
+    activeChunkIndex = 0;
+    activeOnEnd = undefined;
+    activeOnError = undefined;
+    if (endCb) endCb();
+    return;
+  }
+
+  activeChunkIndex = index;
+  const utterance = new SpeechSynthesisUtterance(activeChunks[index]);
+  if (activeSpeechOptions?.speed) {
+    utterance.rate = Math.max(0.5, Math.min(2.0, activeSpeechOptions.speed));
+  }
+  if (activeSpeechOptions?.pitch) {
+    utterance.pitch = Math.max(0.5, Math.min(1.5, activeSpeechOptions.pitch));
+  }
+
+  const voices = getBrowserVoices();
+  if (activeSpeechOptions?.voice && voices.length > 0) {
+    const chosen = voices.find(
+      (v) => v.name === activeSpeechOptions?.voice || v.voiceURI === activeSpeechOptions?.voice
+    );
+    if (chosen) utterance.voice = chosen;
+  }
+
+  utterance.onend = () => {
+    if (token !== playbackToken) return;
+    speakChunkAt(index + 1, token);
+  };
+
+  utterance.onerror = (e: any) => {
+    if (token !== playbackToken) return;
+    if (e?.error === "canceled" || e?.error === "interrupted") {
+      return;
+    }
+    activeUtterance = null;
+    const errCb = activeOnError;
+    activeChunks = [];
+    activeChunkIndex = 0;
+    activeOnEnd = undefined;
+    activeOnError = undefined;
+    if (errCb) errCb(e);
+  };
+
+  activeUtterance = utterance;
+  window.speechSynthesis.speak(utterance);
 }
 
 export function speakText(
@@ -541,28 +690,20 @@ export function speakText(
   try {
     stopSpeech();
 
-    const utterance = new SpeechSynthesisUtterance(text.trim());
-    if (options?.speed) utterance.rate = Math.max(0.5, Math.min(2.0, options.speed));
-    if (options?.pitch) utterance.pitch = Math.max(0.5, Math.min(1.5, options.pitch));
+    const chunks = splitTextIntoSpeechChunks(text);
+    if (chunks.length === 0) return false;
 
-    if (options?.voice) {
-      const voices = getBrowserVoices();
-      const chosen = voices.find((v) => v.name === options.voice || v.voiceURI === options.voice);
-      if (chosen) utterance.voice = chosen;
-    }
+    const token = ++playbackToken;
+    activeChunks = chunks;
+    activeChunkIndex = 0;
+    activeSpeechOptions = options;
+    activeOnEnd = onEnd;
+    activeOnError = onError;
 
-    utterance.onend = () => {
-      activeUtterance = null;
-      if (onEnd) onEnd();
-    };
+    // Warm up voice list in browsers that load voices asynchronously
+    getBrowserVoices();
 
-    utterance.onerror = (e) => {
-      activeUtterance = null;
-      if (onError) onError(e);
-    };
-
-    activeUtterance = utterance;
-    window.speechSynthesis.speak(utterance);
+    speakChunkAt(0, token);
     return true;
   } catch (err) {
     if (onError) onError(err);
@@ -570,6 +711,60 @@ export function speakText(
   }
 }
 
+export function pauseSpeech(): boolean {
+  if (!isSpeechSupported()) return false;
+  try {
+    if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+      window.speechSynthesis.pause();
+      return true;
+    }
+    return window.speechSynthesis.paused;
+  } catch {
+    return false;
+  }
+}
+
+export function resumeSpeech(): boolean {
+  if (!isSpeechSupported()) return false;
+  try {
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+      return true;
+    }
+    // Fallback if paused state dropped while chunks remain queued
+    if (!window.speechSynthesis.speaking && activeChunks.length > 0 && activeChunkIndex < activeChunks.length) {
+      const token = ++playbackToken;
+      window.speechSynthesis.cancel();
+      speakChunkAt(activeChunkIndex, token);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function restartSpeechWithOptions(options?: Partial<ReadAloudSettings>): boolean {
+  if (!isSpeechSupported() || activeChunks.length === 0) return false;
+  try {
+    const resumeIndex = Math.min(activeChunkIndex, activeChunks.length - 1);
+    const token = ++playbackToken;
+    activeSpeechOptions = { ...activeSpeechOptions, ...options };
+    window.speechSynthesis.cancel();
+    speakChunkAt(resumeIndex, token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isSpeechPaused(): boolean {
+  return isSpeechSupported() && window.speechSynthesis.paused;
+}
+
 export function isCurrentlySpeaking(): boolean {
-  return isSpeechSupported() && (window.speechSynthesis.speaking || activeUtterance !== null);
+  return (
+    isSpeechSupported() &&
+    (window.speechSynthesis.speaking || window.speechSynthesis.pending || activeUtterance !== null)
+  );
 }

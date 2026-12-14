@@ -23,7 +23,18 @@ import {
   type ReaderViewMode,
 } from "@/lib/readerSettings";
 import { useReadingSession } from "@/lib/useReadingSession";
-import { loadUserSettings, recordReadingMinutes, speakText, stopSpeech } from "@/lib/appSettings";
+import {
+  loadUserSettings,
+  recordReadingMinutes,
+  speakText,
+  stopSpeech,
+  pauseSpeech,
+  resumeSpeech,
+  restartSpeechWithOptions,
+  isSpeechSupported,
+  getBrowserVoices,
+  subscribeToUserSettings,
+} from "@/lib/appSettings";
 import { documentApi, aiApi, type HighlightRecord, type AiAction, type AiLevel } from "@/lib/api";
 
 // Setup pdf.js worker
@@ -43,12 +54,35 @@ function getCharacterOffset(container: Node, targetNode: Node, targetOffset: num
   return charCount;
 }
 
+async function extractTextFromPdfPage(page: any): Promise<string> {
+  const textContent = await page.getTextContent();
+  if (!textContent || !Array.isArray(textContent.items)) return "";
+  return textContent.items
+    .map((item: any) => ("str" in item ? String(item.str || "") : "") + (item?.hasEOL ? "\n" : " "))
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 interface PDFReaderProps {
   source: DocumentReaderSource;
 }
 
 const ZOOM_STEPS = [50, 75, 100, 125, 150, 175, 200];
 const DEFAULT_ZOOM_IDX = 2; // 100%
+
+const SIDEBAR_WIDTH_STORAGE_KEY = "readable_reader_sidebar_width";
+const DEFAULT_SIDEBAR_WIDTH = 320;
+const MIN_SIDEBAR_WIDTH = 260;
+const MAX_SIDEBAR_WIDTH = 720;
+
+function clampSidebarWidth(width: number, viewportWidth?: number): number {
+  const vw = viewportWidth ?? (typeof window !== "undefined" ? window.innerWidth : 1280);
+  const safeMin = Math.min(MIN_SIDEBAR_WIDTH, Math.max(200, vw - 80));
+  const dynamicMax = Math.max(safeMin, Math.min(MAX_SIDEBAR_WIDTH, Math.floor(vw * 0.65), vw - 280));
+  const safeWidth = Number.isFinite(width) ? width : DEFAULT_SIDEBAR_WIDTH;
+  return Math.round(Math.max(safeMin, Math.min(dynamicMax, safeWidth)));
+}
 
 export default function PDFReader({ source }: PDFReaderProps) {
   const navigate = useNavigate();
@@ -115,8 +149,90 @@ export default function PDFReader({ source }: PDFReaderProps) {
   const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
   const highlightMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // AI Assistant state & refs
+  // AI Assistant & Notes sidebar width state & resize handlers
   const [sidebarTab, setSidebarTab] = useState<"notes" | "ai">("notes");
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = typeof window !== "undefined" ? localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY) : null;
+      if (saved) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          return clampSidebarWidth(parsed);
+        }
+      }
+    } catch {}
+    return DEFAULT_SIDEBAR_WIDTH;
+  });
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [resizeHandleHovered, setResizeHandleHovered] = useState(false);
+  const sidebarWidthRef = useRef<number>(sidebarWidth);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    sidebarWidthRef.current = sidebarWidth;
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    const handleWindowResize = () => {
+      setSidebarWidth((prev) => {
+        const next = clampSidebarWidth(prev, window.innerWidth);
+        if (next !== prev) {
+          try {
+            localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+          } catch {}
+        }
+        return next;
+      });
+    };
+    window.addEventListener("resize", handleWindowResize);
+    return () => {
+      window.removeEventListener("resize", handleWindowResize);
+      if (dragCleanupRef.current) dragCleanupRef.current();
+    };
+  }, []);
+
+  const handleSidebarResizeStart = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startWidth = sidebarWidthRef.current;
+    setIsResizingSidebar(true);
+
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const deltaX = startX - moveEvent.clientX;
+      const nextWidth = clampSidebarWidth(startWidth + deltaX, window.innerWidth);
+      sidebarWidthRef.current = nextWidth;
+      setSidebarWidth(nextWidth);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setIsResizingSidebar(false);
+      dragCleanupRef.current = null;
+    };
+
+    const onMouseUp = () => {
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidthRef.current));
+      } catch {}
+      cleanup();
+    };
+
+    if (dragCleanupRef.current) dragCleanupRef.current();
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  }, []);
   const [aiDropdown, setAiDropdown] = useState<{
     text: string;
     top: number;
@@ -399,16 +515,259 @@ export default function PDFReader({ source }: PDFReaderProps) {
 
   const pageText = currentPageContent?.text || "";
 
-  // Auto-read page text when enabled in settings
+  // Text-to-Speech (TTS) state & PDF.js text fallback
+  const pageKey = `${source.documentId}:${currentPage}`;
+  const [ttsState, setTtsState] = useState<{ key: string; status: "idle" | "playing" | "paused" }>({
+    key: "",
+    status: "idle",
+  });
+  const ttsStatus = ttsState.key === pageKey ? ttsState.status : "idle";
+  const [ttsSpeed, setTtsSpeed] = useState<number>(() => loadUserSettings().readAloud?.speed || 1.0);
+  const [pdfPageTextState, setPdfPageTextState] = useState<{ key: string; text: string }>({
+    key: "",
+    text: "",
+  });
+  const pdfPageText = pdfPageTextState.key === pageKey ? pdfPageTextState.text : "";
+  const pdfDocRef = useRef<any>(null);
+  const currentPageRef = useRef<number>(currentPage);
+  const autoReadPageRef = useRef<string | null>(null);
+
+  const effectivePageText = (pageText || pdfPageText).trim();
+
+  // Warm up browser voices, sync speed preference, and clean up speech on unmount
   useEffect(() => {
-    const userSettings = loadUserSettings();
-    if (userSettings.readAloud?.autoRead && pageText) {
-      speakText(pageText, userSettings.readAloud);
+    if (isSpeechSupported()) {
+      getBrowserVoices();
+      const handleVoicesChanged = () => getBrowserVoices();
+      window.speechSynthesis.addEventListener?.("voiceschanged", handleVoicesChanged);
+      const unsub = subscribeToUserSettings((s) => {
+        if (s.readAloud?.speed) {
+          setTtsSpeed(s.readAloud.speed);
+        }
+      });
+      return () => {
+        window.speechSynthesis.removeEventListener?.("voiceschanged", handleVoicesChanged);
+        unsub();
+        stopSpeech();
+      };
     }
     return () => {
       stopSpeech();
     };
-  }, [currentPage, pageText]);
+  }, []);
+
+  // Reset PDF proxy reference when document changes
+  useEffect(() => {
+    pdfDocRef.current = null;
+  }, [source.documentId]);
+
+  // Stop previous speech immediately when page or document changes
+  useEffect(() => {
+    currentPageRef.current = currentPage;
+    stopSpeech();
+    autoReadPageRef.current = null;
+  }, [currentPage, source.documentId]);
+
+  // Auto-read page text when enabled in settings
+  useEffect(() => {
+    const userSettings = loadUserSettings();
+    if (userSettings.readAloud?.autoRead && effectivePageText && autoReadPageRef.current !== pageKey) {
+      autoReadPageRef.current = pageKey;
+      const started = speakText(
+        effectivePageText,
+        { ...userSettings.readAloud, speed: ttsSpeed },
+        () => setTtsState({ key: pageKey, status: "idle" }),
+        () => setTtsState({ key: pageKey, status: "idle" })
+      );
+      if (started) {
+        queueMicrotask(() => setTtsState({ key: pageKey, status: "playing" }));
+      }
+    }
+  }, [pageKey, effectivePageText, ttsSpeed]);
+
+  const handleTtsPlay = async () => {
+    if (!isSpeechSupported()) {
+      showToast("Text-to-Speech is not supported in this browser.");
+      return;
+    }
+
+    let textToRead = effectivePageText;
+    if (!textToRead && pdfDocRef.current) {
+      try {
+        const page = await pdfDocRef.current.getPage(currentPage);
+        textToRead = await extractTextFromPdfPage(page);
+        if (currentPageRef.current === currentPage) {
+          setPdfPageTextState({ key: pageKey, text: textToRead });
+        }
+      } catch {
+        textToRead = "";
+      }
+    }
+
+    if (!textToRead || !textToRead.trim()) {
+      showToast(`No readable text on page ${currentPage}.`);
+      return;
+    }
+
+    const userReadAloud = loadUserSettings().readAloud;
+    const started = speakText(
+      textToRead,
+      { ...userReadAloud, speed: ttsSpeed },
+      () => setTtsState({ key: pageKey, status: "idle" }),
+      () => {
+        setTtsState({ key: pageKey, status: "idle" });
+        showToast("Unable to play Text-to-Speech in this browser.");
+      }
+    );
+
+    if (started) {
+      setTtsState({ key: pageKey, status: "playing" });
+    }
+  };
+
+  const handleTtsPause = () => {
+    if (pauseSpeech()) {
+      setTtsState({ key: pageKey, status: "paused" });
+    }
+  };
+
+  const handleTtsResume = () => {
+    if (resumeSpeech()) {
+      setTtsState({ key: pageKey, status: "playing" });
+    } else {
+      handleTtsPlay();
+    }
+  };
+
+  const handleTtsStop = () => {
+    stopSpeech();
+    setTtsState({ key: pageKey, status: "idle" });
+  };
+
+  const handleTtsSpeedChange = (newSpeed: number) => {
+    setTtsSpeed(newSpeed);
+    if (ttsStatus === "playing" || ttsStatus === "paused") {
+      const userReadAloud = loadUserSettings().readAloud;
+      if (restartSpeechWithOptions({ ...userReadAloud, speed: newSpeed })) {
+        setTtsState({ key: pageKey, status: "playing" });
+      }
+    }
+  };
+
+  const speedOptions = Array.from(new Set([0.75, 1.0, 1.25, 1.5, 1.75, 2.0, ttsSpeed])).sort((a, b) => a - b);
+
+  const renderTtsControls = () => {
+    if (ttsStatus === "idle") {
+      return (
+        <button
+          type="button"
+          onClick={handleTtsPlay}
+          title={isSpeechSupported() ? "Read current page aloud (Text-to-Speech)" : "Text-to-Speech is not supported in this browser"}
+          aria-label="Play Text-to-Speech for current page"
+          style={{
+            background: themeColors.btnBg,
+            border: `1px solid ${themeColors.border}`,
+            color: themeColors.text,
+            borderRadius: 8,
+            padding: "6px 10px",
+            fontSize: "0.8125rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            display: "flex",
+            alignItems: "center",
+            gap: 5,
+            whiteSpace: "nowrap",
+          }}
+        >
+          <span>🔊</span>
+          <span className="hidden sm:inline">Listen</span>
+        </button>
+      );
+    }
+
+    return (
+      <div
+        role="group"
+        aria-label="Text-to-Speech controls"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+          background: themeColors.btnBg,
+          border: `1px solid ${themeColors.accent}`,
+          borderRadius: 8,
+          padding: "3px 6px",
+        }}
+      >
+        <button
+          type="button"
+          onClick={ttsStatus === "playing" ? handleTtsPause : handleTtsResume}
+          title={ttsStatus === "playing" ? "Pause speech" : "Resume speech"}
+          aria-label={ttsStatus === "playing" ? "Pause speech" : "Resume speech"}
+          style={{
+            background: themeColors.accent,
+            color: "#fff",
+            border: "none",
+            borderRadius: 6,
+            padding: "3px 8px",
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            whiteSpace: "nowrap",
+          }}
+        >
+          {ttsStatus === "playing" ? "⏸ Pause" : "▶ Resume"}
+        </button>
+
+        <button
+          type="button"
+          onClick={handleTtsStop}
+          title="Stop speech"
+          aria-label="Stop speech"
+          style={{
+            background: "transparent",
+            color: themeColors.text,
+            border: `1px solid ${themeColors.border}`,
+            borderRadius: 6,
+            padding: "3px 7px",
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            whiteSpace: "nowrap",
+          }}
+        >
+          ⏹ Stop
+        </button>
+
+        <select
+          value={ttsSpeed}
+          onChange={(e) => handleTtsSpeedChange(parseFloat(e.target.value))}
+          title="Speech speed"
+          aria-label="Speech speed"
+          style={{
+            background: themeColors.bg,
+            color: themeColors.text,
+            border: `1px solid ${themeColors.border}`,
+            borderRadius: 6,
+            padding: "2px 4px",
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            outline: "none",
+          }}
+        >
+          {speedOptions.map((spd) => (
+            <option key={spd} value={spd}>
+              {spd}x
+            </option>
+          ))}
+        </select>
+      </div>
+    );
+  };
 
   // Track active reading time toward daily reading goal with user activity & idle detection
   useEffect(() => {
@@ -930,6 +1289,7 @@ export default function PDFReader({ source }: PDFReaderProps) {
                 </button>
               </div>
             )}
+            {renderTtsControls()}
           </div>
 
           {/* Right: Optional Focus Timer & Exit Button */}
@@ -1575,6 +1935,9 @@ export default function PDFReader({ source }: PDFReaderProps) {
             </button>
           )}
 
+          {/* Text-to-Speech Controls */}
+          {renderTtsControls()}
+
           {/* Focus Mode Entry Button */}
           <button
             type="button"
@@ -1975,6 +2338,7 @@ export default function PDFReader({ source }: PDFReaderProps) {
           ref={mainCanvasRef}
           style={{
             flex: 1,
+            minWidth: 0,
             overflowY: "auto",
             padding: focusMode ? "20px 16px 54px" : "24px 16px 80px",
             display: "flex",
@@ -2161,8 +2525,9 @@ export default function PDFReader({ source }: PDFReaderProps) {
               >
                 <Document
                   file={source.pdfSource}
-                  onLoadSuccess={({ numPages }) => {
-                    setNumPdfPages(numPages);
+                  onLoadSuccess={(pdf) => {
+                    pdfDocRef.current = pdf;
+                    setNumPdfPages(pdf.numPages);
                     setPdfLoading(false);
                   }}
                   onLoadError={(err) => {
@@ -2177,6 +2542,20 @@ export default function PDFReader({ source }: PDFReaderProps) {
                     scale={settings.zoom / 100}
                     renderTextLayer={true}
                     renderAnnotationLayer={true}
+                    onLoadSuccess={(page) => {
+                      if (!pageText) {
+                        extractTextFromPdfPage(page)
+                          .then((txt) => {
+                            if (currentPageRef.current === page.pageNumber) {
+                              setPdfPageTextState({
+                                key: `${source.documentId}:${page.pageNumber}`,
+                                text: txt,
+                              });
+                            }
+                          })
+                          .catch(() => {});
+                      }
+                    }}
                   />
                 </Document>
               </div>
@@ -2188,18 +2567,80 @@ export default function PDFReader({ source }: PDFReaderProps) {
         {/* Slide-out Notes Panel                                              */}
         {/* ------------------------------------------------------------------ */}
         {notesPanelOpen && !focusMode && (
-          <aside
-            style={{
-              width: 320,
-              background: themeColors.toolbar,
-              borderLeft: `1px solid ${themeColors.border}`,
-              display: "flex",
-              flexDirection: "column",
-              flexShrink: 0,
-              zIndex: 28,
-              boxShadow: "-4px 0 16px rgba(0,0,0,0.06)",
-            }}
-          >
+          <>
+            {/* Draggable Vertical Resize Handle */}
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize AI and Notes sidebar"
+              aria-valuenow={sidebarWidth}
+              aria-valuemin={MIN_SIDEBAR_WIDTH}
+              aria-valuemax={MAX_SIDEBAR_WIDTH}
+              title="Drag to resize sidebar (double-click to reset)"
+              onMouseDown={handleSidebarResizeStart}
+              onDoubleClick={() => {
+                const resetWidth = clampSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+                setSidebarWidth(resetWidth);
+                try {
+                  localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(resetWidth));
+                } catch {}
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const step = e.key === "ArrowLeft" ? 24 : -24;
+                  const next = clampSidebarWidth(sidebarWidth + step);
+                  setSidebarWidth(next);
+                  try {
+                    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+                  } catch {}
+                }
+              }}
+              onMouseEnter={() => setResizeHandleHovered(true)}
+              onMouseLeave={() => setResizeHandleHovered(false)}
+              style={{
+                width: 8,
+                marginLeft: -4,
+                marginRight: -4,
+                cursor: "col-resize",
+                flexShrink: 0,
+                zIndex: 35,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                position: "relative",
+                background: isResizingSidebar || resizeHandleHovered ? themeColors.accentTint : "transparent",
+                transition: isResizingSidebar ? "none" : "background 0.15s ease",
+                touchAction: "none",
+              }}
+            >
+              <div
+                style={{
+                  width: isResizingSidebar || resizeHandleHovered ? 3 : 1,
+                  height: isResizingSidebar || resizeHandleHovered ? "100%" : "40px",
+                  borderRadius: 999,
+                  background: isResizingSidebar || resizeHandleHovered ? themeColors.accent : themeColors.border,
+                  opacity: isResizingSidebar || resizeHandleHovered ? 1 : 0.65,
+                  transition: isResizingSidebar ? "none" : "all 0.15s ease",
+                }}
+              />
+            </div>
+
+            <aside
+              style={{
+                width: sidebarWidth,
+                maxWidth: "100%",
+                background: themeColors.toolbar,
+                borderLeft: `1px solid ${themeColors.border}`,
+                display: "flex",
+                flexDirection: "column",
+                flexShrink: 0,
+                zIndex: 28,
+                boxShadow: "-4px 0 16px rgba(0,0,0,0.06)",
+                overflowX: "hidden",
+              }}
+            >
             {/* Sidebar Header with Tabs */}
             <div
               style={{
@@ -2716,8 +3157,11 @@ export default function PDFReader({ source }: PDFReaderProps) {
                         lineHeight: 1.6,
                         color: themeColors.text,
                         whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        overflowWrap: "anywhere",
                         maxHeight: "calc(100vh - 360px)",
                         overflowY: "auto",
+                        overflowX: "hidden",
                       }}
                     >
                       {aiState.answer}
@@ -2758,7 +3202,8 @@ export default function PDFReader({ source }: PDFReaderProps) {
                 )}
               </div>
             )}
-          </aside>
+            </aside>
+          </>
         )}
       </div>
 

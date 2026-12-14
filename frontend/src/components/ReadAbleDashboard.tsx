@@ -5,6 +5,7 @@ import SettingsPage from "./SettingsPage";
 import {
   loadUserSettings,
   saveUserSettings,
+  applyTheme,
   subscribeToUserSettings,
   subscribeToReadingGoal,
   subscribeToReadingStats,
@@ -39,6 +40,8 @@ import {
   SkipForward,
   Menu,
   Bell,
+  Moon,
+  Sun,
   Maximize2,
   Minus,
   Plus,
@@ -150,7 +153,18 @@ export default function ReadAbleDashboard({ initialNav = "Dashboard" }: { initia
   const [currentUser, setCurrentUser] = useState<{ id: number; name: string; email?: string | null; phone?: string | null } | null>(null);
 
   const initialSettings = loadUserSettings();
-  const [theme, setTheme] = useState<"light" | "dark">(initialSettings.appearance.theme || "light");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    return initialSettings.appearance?.theme || "light";
+  });
+
+  const handleToggleTheme = () => {
+    const nextTheme: "light" | "dark" = theme === "dark" ? "light" : "dark";
+    setTheme(nextTheme);
+    applyTheme(nextTheme);
+
+    const current = loadUserSettings(currentUser?.id);
+    saveUserSettings({ ...current, appearance: { theme: nextTheme } }, currentUser?.id);
+  };
   const [activeNav, setActiveNav] = useState(initialNav || "Dashboard");
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -175,6 +189,17 @@ export default function ReadAbleDashboard({ initialNav = "Dashboard" }: { initia
     return calculateClientWeekDays(act);
   });
 
+  // Sync theme when currentUser is loaded
+  useEffect(() => {
+    if (currentUser?.id) {
+      const uSettings = loadUserSettings(currentUser.id);
+      if (uSettings.appearance?.theme && uSettings.appearance.theme !== theme) {
+        setTheme(uSettings.appearance.theme);
+        applyTheme(uSettings.appearance.theme);
+      }
+    }
+  }, [currentUser?.id]);
+
   // Sync stats from backend when user is loaded
   useEffect(() => {
     syncReadingStatsWithBackend(currentUser?.id).then((stats) => {
@@ -190,7 +215,10 @@ export default function ReadAbleDashboard({ initialNav = "Dashboard" }: { initia
   // Real-time synchronization for settings, goal, and streak stats
   useEffect(() => {
     const unsubSettings = subscribeToUserSettings((s) => {
-      setTheme(s.appearance.theme);
+      if (s.appearance?.theme) {
+        setTheme(s.appearance.theme);
+        applyTheme(s.appearance.theme);
+      }
       setFont(s.reading.fontFamily);
       setFontSize(s.reading.fontSize);
       setContrast(s.reading.contrast);
@@ -633,6 +661,7 @@ const handleFileSelected = async (
           .doc-pct{order:3;}
           .topbar-right{gap:8px;}
           .darkmode-toggle span{display:none;}
+          .darkmode-toggle .toggle-status{display:none;}
         }
 
         .sidebar{background:var(--card);border-right:1px solid var(--border);padding:24px 16px;display:flex;flex-direction:column;}
@@ -655,7 +684,9 @@ const handleFileSelected = async (
         .search input{min-width:0;}
         .search input{border:none;outline:none;background:none;width:100%;font-size:0.875rem;color:var(--text-1);}
         .topbar-right{display:flex;align-items:center;gap:14px;}
-        .darkmode-toggle{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--border);border-radius:999px;padding:6px 12px;font-size:0.8125rem;cursor:pointer;}
+        .darkmode-toggle{display:flex;align-items:center;gap:8px;background:var(--card);color:var(--text-1);border:1px solid var(--border);border-radius:999px;padding:6px 12px;font-size:0.8125rem;font-weight:500;cursor:pointer;font-family:inherit;line-height:1;transition:background .2s,border-color .2s;}
+        .darkmode-toggle:hover{background:var(--card-soft);}
+        .darkmode-toggle:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
         .switch{width:36px;height:20px;border-radius:999px;background:var(--border);position:relative;transition:.2s;}
         .switch::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:.2s;}
         .readable-root[data-theme="dark"] .switch{background:var(--accent);}
@@ -895,17 +926,32 @@ const handleFileSelected = async (
             </div>
 
             <div className="topbar-right">
-              <div className="darkmode-toggle" onClick={() => {
-                setTheme((t) => {
-                  const next = t === "dark" ? "light" : "dark";
-                  const current = loadUserSettings(currentUser?.id);
-                  saveUserSettings({ ...current, appearance: { theme: next } }, currentUser?.id);
-                  return next;
-                });
-              }}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={theme === "dark"}
+                aria-label={`Dark mode: currently ${theme === "dark" ? "on" : "off"}. Click or press Enter to toggle.`}
+                title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+                className="darkmode-toggle"
+                onClick={handleToggleTheme}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    handleToggleTheme();
+                  }
+                }}
+              >
+                {theme === "dark" ? (
+                  <Moon size={15} style={{ color: "var(--accent)" }} aria-hidden="true" />
+                ) : (
+                  <Sun size={15} style={{ color: "var(--warning)" }} aria-hidden="true" />
+                )}
                 <span>Dark mode</span>
-                <div className="switch" />
-              </div>
+                <span className="toggle-status" style={{ fontSize: "0.6875rem", fontWeight: 600, color: "var(--text-3)" }}>
+                  [{theme === "dark" ? "ON" : "OFF"}]
+                </span>
+                <div className="switch" aria-hidden="true" />
+              </button>
 
               <div className="rel">
                 <button
@@ -962,7 +1008,7 @@ const handleFileSelected = async (
           </div>
 
           {activeNav === "Settings" ? (
-            <SettingsPage currentUser={currentUser} onThemeChange={setTheme} />
+            <SettingsPage currentUser={currentUser} onThemeChange={setTheme} currentTheme={theme} />
           ) : (
             <>
               <h2 className="greet">Good morning, {currentUser?.name?.split(" ")[0] || "User"} 👋</h2>
