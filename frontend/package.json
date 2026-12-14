@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "generate:routes": "node -e \"import('vite').then(({ resolveConfig }) => resolveConfig({}, 'build')).catch((err) => { console.error(err); process.exit(1); })\"",
+    "build": "npm run generate:routes && tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview"
   },
