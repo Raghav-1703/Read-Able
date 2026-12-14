@@ -9,6 +9,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import {
+  API_BASE_URL,
   readingApi,
   type HighlightRecord,
   type NoteRecord,
@@ -156,7 +157,7 @@ export function useReadingSession(
     const token = typeof window !== "undefined" ? localStorage.getItem("readable_token") : null;
 
     try {
-      fetch(`/api/documents/${docIdStr}/progress`, {
+      fetch(`${API_BASE_URL}/documents/${docIdStr}/progress`, {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
@@ -562,7 +563,7 @@ export function useReadingSession(
 
         if (noteId > 0) {
           // Flush PATCH
-          fetch(`/api/documents/${docIdStr}/notes/${noteId}`, {
+          fetch(`${API_BASE_URL}/documents/${docIdStr}/notes/${noteId}`, {
             method: "PATCH",
             headers: {
               "Content-Type": "application/json",
@@ -573,7 +574,7 @@ export function useReadingSession(
           }).catch(() => {});
         } else if (trimmed) {
           // Flush POST
-          fetch(`/api/documents/${docIdStr}/notes`, {
+          fetch(`${API_BASE_URL}/documents/${docIdStr}/notes`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",

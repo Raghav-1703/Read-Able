@@ -2,15 +2,34 @@
 import express from "express";
 import cors from "cors";
 import "dotenv/config";
+import { config } from "./config/env.js";
 import routes from "./routes/index.js";
 import { errorMiddleware } from "./shared/middleware/error.middleware.js";
 
 const app = express();
 
-// CORS — allow frontend dev server
+// CORS — allow local dev and configured production frontend origins
+const allowedOrigins = [
+  "http://localhost:5173",
+  "http://localhost:3000",
+  ...(config.corsOrigin
+    ? config.corsOrigin
+        .split(",")
+        .map((origin) => origin.trim().replace(/\/+$/, ""))
+        .filter(Boolean)
+    : []),
+];
+
 app.use(
   cors({
-    origin: ["http://localhost:5173", "http://localhost:3000"],
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      const normalized = origin.replace(/\/+$/, "");
+      if (allowedOrigins.includes(normalized)) {
+        return callback(null, true);
+      }
+      return callback(new Error("Not allowed by CORS"));
+    },
     credentials: true,
   })
 );

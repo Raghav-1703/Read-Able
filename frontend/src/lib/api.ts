@@ -21,8 +21,14 @@ export interface ReadingStats {
 // Centralized API client for all backend calls
 import axios from "axios";
 
+const rawApiUrl = (import.meta.env.VITE_API_URL || "/api").trim().replace(/\/+$/, "");
+export const API_BASE_URL =
+  rawApiUrl === "/api" || rawApiUrl.endsWith("/api")
+    ? rawApiUrl
+    : `${rawApiUrl}/api`;
+
 const api = axios.create({
-  baseURL: "/api",
+  baseURL: API_BASE_URL,
 });
 
 // Attach JWT token automatically from localStorage

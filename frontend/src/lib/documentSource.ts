@@ -5,7 +5,7 @@
  * Integrates directly with Phase 1 (PDF streaming) and Phase 2 (Text extraction).
  */
 
-import { documentApi } from "@/lib/api";
+import { API_BASE_URL, documentApi } from "@/lib/api";
 
 export interface ExtractedPage {
   pageNumber: number;
@@ -87,7 +87,7 @@ export async function resolveDocumentSource(
   // Fetch the PDF stream using the authenticated documentApi client
   // so the Authorization: Bearer <token> header is attached via the axios interceptor.
   // Pass the binary ArrayBuffer directly to avoid blob URL fetch and revocation issues.
-  let pdfSource: string | ArrayBuffer = `/api/documents/${doc.id}/stream`;
+  let pdfSource: string | ArrayBuffer = `${API_BASE_URL}/documents/${doc.id}/stream`;
   try {
     const streamRes = await documentApi.getStream(numId);
     if (streamRes.data) {

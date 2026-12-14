@@ -1,4 +1,4 @@
-// Unified storage service facade delegating to the configured storage provider
+// Unified storage service facade delegating to the LocalStorageProvider
 import { LocalStorageProvider } from "./local.storage.js";
 
 // Initialize default storage provider (LocalStorageProvider)

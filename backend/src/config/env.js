@@ -11,11 +11,12 @@ if (process.env.JWT_SECRET.length < 32) {
 }
 
 export const config = {
-  port: Number(process.env.PORT),
+  port: Number(process.env.PORT) || 3001,
   jwtSecret: process.env.JWT_SECRET,
-  jwtExpiresIn: process.env.JWT_EXPIRES_IN,
-  bcryptSaltRounds: Number(process.env.BCRYPT_SALT_ROUNDS),
-  nodeEnv: process.env.NODE_ENV,
+  jwtExpiresIn: process.env.JWT_EXPIRES_IN || "7d",
+  bcryptSaltRounds: Number(process.env.BCRYPT_SALT_ROUNDS) || 12,
+  nodeEnv: process.env.NODE_ENV || "development",
+  corsOrigin: process.env.CORS_ORIGIN || "",
   groqApiKey: process.env.GROQ_API_KEY,
   groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
 };
