@@ -1,19 +1,325 @@
-# Read-Able
-ReadAble is an accessibility-focused web application designed to provide a personalized and comfortable reading experience. It helps users reduce visual and cognitive load through adjustable text size, spacing, contrast, focus mode, sentence highlighting, and reading assistance. The project follows a user-centered, iterative development approach.
+# ReadAble
 
-## Key Features
+ReadAble is an accessibility-focused web application for reading and studying PDF documents. Long technical documents, dense typography, and unfamiliar terminology create high visual and cognitive load; ReadAble addresses this by combining a customizable dual-mode PDF/text reader, browser text-to-speech, distraction-free focus mode, highlights and notes, reading progress tracking, and AI-assisted passage explanations in one interface.
 
-- **Personalized Reader**: Dual-mode reading interface with extracted distraction-free text or canvas PDF view.
-- **Settings & Accessibility**:
-  - Live typography customization (OpenDyslexic, Lexend, Inter, System fonts)
-  - Contrast themes (Standard, High Contrast, Cream background)
-  - Text scaling and line spacing adjustments
-  - Dyslexia-friendly font, high contrast, and reduced motion accessibility modes
-  - Text-to-speech Read Aloud with custom voice selection, pitch, rate controls, and auto-read on open
-  - Daily reading goals tracking with midnight auto-reset
-  - Profile and security controls: name/phone update, password change, data export, and reading history cleanup
-- **AI Reading Assistant**: Groq-powered technical and simple level explanations, summaries, and definitions.
+## Live Demo
+
+- **Live Application:** [https://read-able-plum.vercel.app/](https://read-able-plum.vercel.app/)
+- **Backend Health Check:** [https://readable-backend-6qtx.onrender.com/api/health](https://readable-backend-6qtx.onrender.com/api/health)
+- **Repository:** [https://github.com/Raghav-1703/Read-Able](https://github.com/Raghav-1703/Read-Able)
+
+The production setup runs the React frontend on **Vercel**, the Express API on **Render**, and PostgreSQL on **Neon**.
+
+---
+
+## Features
+
+### Document Management & PDF Processing
+- **PDF Upload & Deduplication:** Upload `.pdf` files (defaults to 10 MB, configurable via `MAX_UPLOAD_MB`) with server-side `%PDF-` validation and SHA-256 content hashing to prevent duplicate entries.
+- **Library Management:** List, rename, search, and delete uploaded documents per authenticated user.
+- **Protected PDF Streaming:** Streams PDF files through JWT-authenticated backend endpoints (`/api/documents/:id/stream`) with ownership verification and `Cache-Control: private, no-store`.
+- **Page-by-Page Text Extraction:** Extracts and normalizes text into structured pages and paragraphs (`pdfjs-dist`) in the background and caches results in PostgreSQL.
+
+### Reader, Annotations & Study Tools
+- **Dual-Mode Reader:** Switch between rendered PDF pages (`react-pdf`) and extracted distraction-free text view.
+- **Reading Progress & Resume Reading:** Automatically saves the current and furthest page so documents reopen where you left off; supports bookmarking and history views.
+- **Highlights & Notes:** Create red or yellow text highlights on pages and write page-linked notes with debounced autosave in a horizontally resizable right sidebar.
+- **Focus Mode:** Minimizes surrounding chrome while reading and includes an optional Pomodoro timer (`25` min focus / `5` min break) with pause, resume, and reset controls.
+- **AI Reading Assistant:** Query selected passages using Groq (`EXPLAIN`, `SUMMARIZE`, or `DEFINE`) at either a `SIMPLE` or `TECHNICAL` explanation level.
+
+### Accessibility, Customization & Tracking
+- **Typography & Contrast Controls:** Switch between `OpenDyslexic`, `Lexend`, `Inter`, and system fonts; adjust text size, zoom, line spacing, high-contrast or cream themes, and reduced motion.
+- **Light & Dark Mode:** Synchronized theme toggle across the Dashboard and Settings page, persisted per user.
+- **Read Aloud (Text-to-Speech):** Browser-based speech synthesis (`window.speechSynthesis`) with voice selection, rate and pitch controls, chunked long-page playback, and optional auto-read.
+- **Search, Goals & Reading Streaks:** Case-insensitive global document search (`Ctrl + K`), daily reading goal configuration, consecutive-day streak tracking, weekly completion indicators, and idle-aware reading time logging.
+- **Account & Privacy Controls:** Registration and login via email or phone, profile updates, password changes, JSON user data export, reading history clearing, and permanent account deletion.
+
+---
+
+## Screenshots
+
+Application screenshots are not yet committed to the repository. Screenshots of the dashboard, PDF reader, and accessibility settings can be added under a `docs/screenshots/` directory and linked here.
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | React 19, TypeScript, Vite 8, TanStack Router (`@tanstack/react-router`, `@tanstack/router-plugin`), Tailwind CSS v4, Axios, Lucide React, `react-pdf`, `oxlint` |
+| **Backend** | Node.js (ESM), Express 5, Multer (in-memory upload), `cors`, `dotenv` |
+| **Database & ORM** | PostgreSQL 16 (local via Docker Compose) / Neon PostgreSQL (production), Prisma (`@prisma/client`, `prisma`) |
+| **Authentication** | JSON Web Tokens (`jsonwebtoken`), `bcryptjs` |
+| **PDF & Storage** | `pdfjs-dist` (extraction & rendering), Node `crypto` (SHA-256), `LocalStorageProvider` (`backend/uploads/documents/` in dev), Private Vercel Blob (`@vercel/blob` in production) |
+| **AI Integration** | Groq SDK (`groq-sdk`, default model `openai/gpt-oss-120b`) |
+| **Deployment** | Vercel (frontend & private Blob storage), Render (backend API), Neon (PostgreSQL) |
+
+---
+
+## Application Architecture
+
+```mermaid
+flowchart LR
+    User["Browser (React + Vite + TanStack Router)"] -->|HTTPS + JWT Bearer| API["Express 5 API (Render)"]
+    User -->|PDF.js + Web Speech API| User
+    API -->|Prisma ORM| DB["PostgreSQL (Neon / Docker)"]
+    API -->|Local Dev| Disk["Local Disk (backend/uploads/ & data/reading_stats/)"]
+    API -->|Production| Blob["Private Vercel Blob (@vercel/blob)"]
+    API -->|AI Query Service| Groq["Groq API"]
+```
+
+1. **Client (`frontend/`):** Authenticates users via `/api/auth/*`, stores the JWT in `localStorage` (`readable_token`), and attaches `Authorization: Bearer <token>` to Axios requests and PDF.js `fetch` streaming requests. Extracted text views, highlights, notes, TTS playback, and reader preferences are managed in the browser and synced with the backend.
+2. **Server (`backend/`):** Verifies JWTs via `authenticate` middleware, accepts in-memory PDF uploads with Multer (bounded by `MAX_UPLOAD_MB`), saves PDFs through `storageService` (local disk in development, private Vercel Blob in production), stores the resulting `fileUrl` and structured records in PostgreSQL via Prisma, extracts page text asynchronously via `pdfjs-dist`, keeps reading streak/goal JSON in `backend/data/reading_stats/`, and forwards AI passage queries to Groq.
+
+### Storage & Protected Streaming
+- **Hybrid Storage (`STORAGE_PROVIDER`):** Uses `LocalStorageProvider` (`backend/uploads/documents/`, auto-created and gitignored) when `STORAGE_PROVIDER=local` or when unset outside production, and `VercelBlobStorageProvider` (`@vercel/blob`, `access: "private"`) when `STORAGE_PROVIDER=blob` or `NODE_ENV=production`.
+- **Protected `/api/documents/:id/stream` Flow:** Every stream request passes through JWT `authenticate` middleware, verifies that the document belongs to `req.user.id` (`documentService.getDocumentById`), checks file existence in the active storage provider, and pipes the PDF bytes back with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff` so private Blob URLs are never exposed directly to the browser.
+
+---
+
+## Project Structure
+
+```text
+Read-Able/
+├── backend/
+│   ├── prisma/
+│   │   ├── migrations/              # Existing Prisma database migrations
+│   │   └── schema.prisma            # PostgreSQL schema (User, Document, DocumentPage, ReadingProgress, Note, Highlight)
+│   ├── src/
+│   │   ├── config/                  # Environment validation and Prisma client setup
+│   │   ├── features/
+│   │   │   ├── ai/                  # Groq AI explanation, summary, and definition endpoints
+│   │   │   ├── auth/                # Registration, login, and current-user endpoints
+│   │   │   ├── documents/           # Upload, CRUD, PDF streaming, and text extraction pipeline
+│   │   │   ├── reading/             # Progress, bookmarks, notes, highlights, and reading streak stats
+│   │   │   └── users/               # Profile, password change, and account deletion
+│   │   ├── routes/                  # Root /api router mounting feature routes
+│   │   ├── shared/
+│   │   │   ├── middleware/          # JWT authentication, Multer upload, and error handling
+│   │   │   ├── storage/             # LocalStorageProvider & VercelBlobStorageProvider facade
+│   │   │   └── utils/               # Custom errors and response helpers
+│   │   ├── app.js                   # Express app, CORS, health route, and middleware
+│   │   └── server.js                # Database connection and HTTP server entry point
+│   ├── tests/                       # Node built-in test runner suites (node:test)
+│   ├── .env.example
+│   └── package.json
+├── frontend/
+│   ├── public/                      # Static icons
+│   ├── src/
+│   │   ├── assets/                  # Logos and static assets
+│   │   ├── components/              # Dashboard, PDFReader, SettingsPage, Navbar, Footer, Preferences
+│   │   ├── lib/                     # Axios API client, settings/TTS helpers, reading session hook
+│   │   ├── routes/                  # TanStack file-based routes
+│   │   ├── main.tsx                 # Router initialization and app mount
+│   │   └── index.css                # Global and theme styles
+│   ├── .env.example
+│   ├── package.json
+│   ├── vercel.json                  # SPA rewrite rules for Vercel
+│   └── vite.config.ts               # Vite, Tailwind, and TanStack Router plugin config
+├── scripts/
+│   └── generate-demo-pdf.mjs        # Helper script to generate a sample demo PDF
+├── docker-compose.yml               # Local PostgreSQL 16 service on port 5433
+├── LICENSE                          # MIT License
+└── README.md
+```
+
+---
+
+## Getting Started / Local Setup
+
+### Prerequisites
+- **Node.js:** `>= 20.19`
+- **npm**
+- **Docker** (recommended for local PostgreSQL via `docker-compose.yml`) or a local PostgreSQL 16 instance
+
+### 1. Clone the repository
+```bash
+git clone https://github.com/Raghav-1703/Read-Able.git
+cd Read-Able
+```
+
+### 2. Install dependencies
+```bash
+cd backend
+npm install
+
+cd ../frontend
+npm install
+```
+
+### 3. Configure environment variables
+Copy the backend example file and configure at least `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET` (>= 32 characters), and `STORAGE_PROVIDER="local"` (leave `MAX_UPLOAD_MB` empty locally so it uses the `10` MB default):
+
+```bash
+cd ../backend
+cp .env.example .env
+```
+
+On Windows PowerShell:
+```powershell
+Copy-Item .env.example .env
+```
+
+*(Optional for local dev)* In `frontend/`, Vite automatically proxies `/api` requests to `http://localhost:3001`, so `frontend/.env` is not needed locally unless overriding the backend URL.
+
+### 4. Start the local database and apply Prisma migrations
+From the repository root, start the PostgreSQL container (runs on port `5433` matching `backend/.env.example`):
+
+```bash
+docker compose up -d
+```
+
+Then generate the Prisma Client and apply existing migrations from `backend/`:
+
+```bash
+cd backend
+npx prisma generate
+npx prisma migrate deploy
+```
+
+### 5. Run the application
+Start the backend server (from `backend/`):
+```bash
+npm run dev
+```
+
+Start the frontend development server in a second terminal (from `frontend/`):
+```bash
+npm run dev
+```
+
+The frontend runs on `http://localhost:5173` and the backend API runs on `http://localhost:3001`.
+
+### Useful Scripts
+- **Backend tests:** `npm test` (inside `backend/`, uses `node --test tests/*.test.js`; integration suites require an active PostgreSQL connection)
+- **Frontend build:** `npm run build` (inside `frontend/`, runs route generation, `tsc -b`, and `vite build`)
+- **Frontend lint:** `npm run lint` (inside `frontend/`, runs `oxlint`)
+
+---
+
+## Environment Variables
+
+Do not commit `.env` files or real credentials. Create local `.env` files from the provided `.env.example` templates.
+
+### Backend (`backend/.env` — Local vs Render)
+
+| Variable | Local Development | Render (Production) | Description |
+| :--- | :--- | :--- | :--- |
+| `NODE_ENV` | `development` | `production` | Runtime environment (`production` defaults storage to `blob`) |
+| `STORAGE_PROVIDER` | `local` | `blob` (or unset) | Storage backend (`local` -> `backend/uploads/documents/`, `blob` -> private Vercel Blob) |
+| `BLOB_READ_WRITE_TOKEN` | Not required | Required (`vercel_blob_rw_...`) | Private Vercel Blob store token (validated at startup when provider is `blob`) |
+| `MAX_UPLOAD_MB` | Leave empty (`10` MB default) | Optional positive number (e.g. `10`) | Maximum PDF upload size in MB; invalid values fail startup |
+| `JWT_SECRET` | Random string (>= 32 chars) | Fixed random secret (>= 32 chars) | Signing secret for JWTs; keep fixed in Render so logins survive restarts |
+| `DATABASE_URL` | `postgresql://readable:YOUR_PASSWORD@localhost:5433/readable_db` | Neon pooled connection string (`-pooler`) | Primary PostgreSQL connection URL used by Prisma Client |
+| `DIRECT_URL` | `postgresql://readable:YOUR_PASSWORD@localhost:5433/readable_db` | Neon direct connection string | Direct PostgreSQL URL used by `prisma migrate deploy` |
+| `CORS_ORIGIN` | Optional | `https://your-frontend.vercel.app` | Comma-separated allowed frontend origins |
+| `GROQ_API_KEY` | `your_groq_api_key` (for AI features) | `your_groq_api_key` | Groq API key for AI explanation, summary, and definition endpoints |
+
+Optional backend overrides: `JWT_EXPIRES_IN` (default `7d`), `BCRYPT_SALT_ROUNDS` (default `12`), `PORT` (default `3001`), and `GROQ_MODEL` (default `openai/gpt-oss-120b`).
+
+### Frontend (`frontend/.env` — based on `frontend/.env.example`)
+
+| Variable | Required | Description | Example / Placeholder |
+| :--- | :--- | :--- | :--- |
+| `VITE_API_URL` | Prod | Base URL of the deployed backend API ending in `/api` (defaults to `/api` locally for Vite dev proxy) | `https://your-backend-service.onrender.com/api` |
+
+---
+
+## API Overview
+
+All protected routes require `Authorization: Bearer <token>`.
+
+### Health & Authentication
+
+| Method | Endpoint | Purpose | Auth |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/health` | Service health check | Public |
+| `POST` | `/api/auth/register` | Create a new user account | Public |
+| `POST` | `/api/auth/login` | Authenticate user and return JWT | Public |
+| `GET` | `/api/auth/me` | Get authenticated user details | JWT |
+
+### Documents, Streaming & AI
+
+| Method | Endpoint | Purpose | Auth |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/documents` | List documents owned by the user | JWT |
+| `POST` | `/api/documents` | Upload a PDF (`multipart/form-data`) or create metadata | JWT |
+| `GET` | `/api/documents/:id` | Retrieve single document metadata | JWT |
+| `PUT` | `/api/documents/:id` | Update document title or filename | JWT |
+| `DELETE` | `/api/documents/:id` | Delete document record and stored PDF file | JWT |
+| `GET` | `/api/documents/:id/stream` | Stream the raw PDF file | JWT |
+| `GET` | `/api/documents/:id/content` | Get extracted page text and status | JWT |
+| `POST` | `/api/documents/:id/ai/query` | Run AI `EXPLAIN`, `SUMMARIZE`, or `DEFINE` on a passage | JWT |
+
+### Reading Progress, Annotations & Stats
+
+| Method | Endpoint | Purpose | Auth |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/documents/:documentId/reading` | Fetch progress, notes, and highlights for a document | JWT |
+| `PUT` | `/api/documents/:documentId/progress` | Save current reading page and progress | JWT |
+| `POST` | `/api/documents/:documentId/progress/reset` | Reset reading progress for a document | JWT |
+| `POST` / `PATCH` / `DELETE` | `/api/documents/:documentId/notes` | Create, update, or delete document notes | JWT |
+| `POST` / `PATCH` / `DELETE` | `/api/documents/:documentId/highlights` | Create, recolor, or delete highlights | JWT |
+| `GET` | `/api/reading/recent` | List recently read documents | JWT |
+| `GET` | `/api/reading/bookmarks` | List documents with saved reading positions | JWT |
+| `GET` | `/api/reading/notes` | Aggregate notes across user documents | JWT |
+| `GET` | `/api/reading/stats` | Get streak, weekly days, and daily goal stats | JWT |
+| `POST` | `/api/reading/log-activity` | Log reading activity minutes | JWT |
+| `PATCH` | `/api/reading/goal` | Update daily reading goal target (minutes) | JWT |
+
+### Users
+
+| Method | Endpoint | Purpose | Auth |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/users/profile` | Retrieve user profile | JWT |
+| `PATCH` | `/api/users/profile` | Update name or phone number | JWT |
+| `POST` | `/api/users/change-password` | Change account password | JWT |
+| `DELETE` | `/api/users/account` | Permanently delete user account and data | JWT |
+
+---
+
+## Deployment
+
+1. **Database (Neon PostgreSQL):** Create a Neon project and copy both the pooled connection string (`-pooler`) for `DATABASE_URL` and the direct connection string for `DIRECT_URL`.
+2. **File Storage (Vercel Blob — Private):** Create a **private** Blob store in Vercel and copy its `BLOB_READ_WRITE_TOKEN` for Render.
+3. **Backend (Render):**
+   - Root directory: `backend`
+   - Build command: `npm install` (`postinstall` runs `prisma generate`)
+   - Start command: `npm run start:prod` (`npx prisma migrate deploy && node src/server.js`)
+   - Required env vars: `NODE_ENV=production`, `STORAGE_PROVIDER=blob`, `BLOB_READ_WRITE_TOKEN`, `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, `CORS_ORIGIN`, `GROQ_API_KEY`, and optional `MAX_UPLOAD_MB` (e.g. `10`)
+   - If running migrations manually against Neon from local `backend/`, run `npx prisma migrate deploy` with the Neon URLs configured.
+4. **Frontend (Vercel):**
+   - Root directory: `frontend`
+   - Build command: `npm run build` (`npm run generate:routes && tsc -b && vite build`)
+   - Output directory: `dist`
+   - Client-side route fallback handled via `frontend/vercel.json`
+   - Required env var: `VITE_API_URL` pointing to the Render backend `/api` URL
+
+### Known Limitations
+- **Render Free Plan Sleep / Cold Starts:** Render free-tier web services spin down after periods of inactivity, so the first request after idle time experiences cold-start delay.
+- **Reading Statistics Stored on Disk:** Uploaded PDFs persist in private Vercel Blob in production, but reading streak and daily goal JSON files (`backend/data/reading_stats/`) are still stored on Render's ephemeral local filesystem and can reset across service restarts or redeployments.
+- **PDF Upload Size Limit:** Multer buffers uploaded PDFs in memory before persisting them, so uploads are capped server-side via `MAX_UPLOAD_MB` (default `10` MB) to stay within Render memory limits.
+
+---
+
+## Future Improvements
+
+- Direct-to-Blob client uploads for large PDFs without buffering files in Render memory.
+- Migrating reading streak and daily goal statistics from local JSON files to PostgreSQL.
+- Folder or tag-based document organization in the library.
+- OCR support for scanned or image-only PDFs that contain no embedded text layer.
+- Automated end-to-end browser tests covering upload, reader rendering, and AI workflows.
+
+---
+
+## Contributing
+
+1. Fork the repository and create a feature branch from `main`.
+2. Make focused changes and verify both `npm run build` / `npm run lint` in `frontend/` and `npm test` in `backend/`.
+3. Open a pull request describing the changes and verification performed.
+
+---
 
 ## License
 
-This project is PRIVATE and only accessible to team members - see the [LICENSE](LICENSE) file for details.
+This project is released under the [MIT License](LICENSE).

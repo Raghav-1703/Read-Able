@@ -1,5 +1,22 @@
 import "dotenv/config";
 
+export const DEFAULT_MAX_UPLOAD_MB = 10;
+
+export const resolveMaxUploadMb = (rawValue = process.env.MAX_UPLOAD_MB) => {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+    return DEFAULT_MAX_UPLOAD_MB;
+  }
+
+  const parsed = Number(String(rawValue).trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid MAX_UPLOAD_MB '${rawValue}'. Must be a positive number (in MB).`
+    );
+  }
+
+  return parsed;
+};
+
 if (!process.env.JWT_SECRET) {
   console.error("FATAL: JWT_SECRET is not set.");
   process.exit(1);
@@ -31,6 +48,14 @@ if (storageProvider === "blob" && !blobReadWriteToken) {
   process.exit(1);
 }
 
+let maxUploadMb;
+try {
+  maxUploadMb = resolveMaxUploadMb(process.env.MAX_UPLOAD_MB);
+} catch (err) {
+  console.error(`FATAL: ${err.message}`);
+  process.exit(1);
+}
+
 export const config = {
   port: Number(process.env.PORT) || 3001,
   jwtSecret: process.env.JWT_SECRET,
@@ -40,6 +65,8 @@ export const config = {
   corsOrigin: process.env.CORS_ORIGIN || "",
   storageProvider,
   blobReadWriteToken,
+  maxUploadMb,
+  maxFileSizeBytes: Math.floor(maxUploadMb * 1024 * 1024),
   groqApiKey: process.env.GROQ_API_KEY,
   groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
 };

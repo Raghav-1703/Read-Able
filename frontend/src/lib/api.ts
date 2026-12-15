@@ -33,10 +33,29 @@ const api = axios.create({
 
 // Attach JWT token automatically from localStorage
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("readable_token");
+  const token =
+    typeof window !== "undefined" ? localStorage.getItem("readable_token")?.trim() : null;
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
+
+// Clear stale auth tokens when protected endpoints reject an expired or invalid JWT
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const requestUrl = String(error?.config?.url || "");
+    const isAuthAttempt =
+      requestUrl.includes("/auth/login") || requestUrl.includes("/auth/register");
+
+    if (status === 401 && !isAuthAttempt && typeof window !== "undefined") {
+      localStorage.removeItem("readable_token");
+      localStorage.removeItem("readable_user");
+    }
+
+    return Promise.reject(error);
+  }
+);
 
 export const authApi = {
   register: (data: {
@@ -60,7 +79,7 @@ export interface DocumentItem {
   id: number;
   title: string;
   fileName: string;
-  s3Key: string;
+  fileUrl: string;
   fileSize: number;
   mimeType: string;
   userId: number;
@@ -84,7 +103,7 @@ export const documentApi = {
     fileName?: string;
     fileSize?: number;
     mimeType?: string;
-    s3Key?: string;
+    fileUrl?: string;
   }) =>
     api.post<{ success: boolean; data: DocumentItem }>("/documents", data),
 

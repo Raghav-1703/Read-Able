@@ -8,7 +8,7 @@
  */
 
 import { useState, useEffect } from "react";
-import { createFileRoute, redirect, Link } from "@tanstack/react-router";
+import { createFileRoute, redirect, Link, useNavigate } from "@tanstack/react-router";
 import PDFReader from "@/components/PDFReader";
 import {
   resolveDocumentSource,
@@ -23,10 +23,10 @@ export const Route = createFileRoute("/documents/$id/read")({
   beforeLoad: () => {
     const token =
       typeof window !== "undefined"
-        ? localStorage.getItem("readable_token")
+        ? localStorage.getItem("readable_token")?.trim()
         : null;
     if (!token) {
-      throw redirect({ to: "/" });
+      throw redirect({ to: "/login" });
     }
   },
   head: () => ({
@@ -53,11 +53,22 @@ type State =
 
 function ReaderPage() {
   const { id } = Route.useParams();
+  const navigate = useNavigate();
   const [state, setState] = useState<State>({ status: "loading" });
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      // Wait for and verify token from localStorage after reload before firing protected API calls
+      const token =
+        typeof window !== "undefined"
+          ? localStorage.getItem("readable_token")?.trim()
+          : null;
+      if (!token && id !== "demo") {
+        navigate({ to: "/login", replace: true });
+        return;
+      }
+
       try {
         const source = await resolveDocumentSource(id);
         if (cancelled) return;
@@ -77,7 +88,7 @@ function ReaderPage() {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, navigate]);
 
   if (state.status === "loading") {
     return (
@@ -129,12 +140,20 @@ function ReaderPage() {
         <div style={{ fontSize: "0.875rem", color: "#888" }}>
           The document <code>"{id}"</code> does not exist.
         </div>
-        <Link
-          to="/dashboard"
-          style={{ color: "#6c63ff", fontSize: "0.875rem", marginTop: 4 }}
-        >
-          Back to Dashboard
-        </Link>
+        <div style={{ display: "flex", gap: 16, marginTop: 4 }}>
+          <Link
+            to="/login"
+            style={{ color: "#6c63ff", fontSize: "0.875rem" }}
+          >
+            Log in
+          </Link>
+          <Link
+            to="/dashboard"
+            style={{ color: "#6c63ff", fontSize: "0.875rem" }}
+          >
+            Back to Dashboard
+          </Link>
+        </div>
       </div>
     );
   }
@@ -159,12 +178,20 @@ function ReaderPage() {
         <div style={{ fontSize: "0.875rem", color: "#888" }}>
           {state.message}
         </div>
-        <Link
-          to="/dashboard"
-          style={{ color: "#6c63ff", fontSize: "0.875rem", marginTop: 4 }}
-        >
-          Back to Dashboard
-        </Link>
+        <div style={{ display: "flex", gap: 16, marginTop: 4 }}>
+          <Link
+            to="/login"
+            style={{ color: "#6c63ff", fontSize: "0.875rem" }}
+          >
+            Log in
+          </Link>
+          <Link
+            to="/dashboard"
+            style={{ color: "#6c63ff", fontSize: "0.875rem" }}
+          >
+            Back to Dashboard
+          </Link>
+        </div>
       </div>
     );
   }

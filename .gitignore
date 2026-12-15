@@ -147,3 +147,6 @@ vite.config.ts.timestamp-*
 
 frontend/src/routeTree.gen.ts
 AGENTS.md
+
+# Local PDF uploads directory
+backend/uploads/

@@ -392,8 +392,16 @@ const handleFileSelected = async (
       toast("Document uploaded successfully");
     }
     await loadDocuments();
-  } catch {
-    toast("Failed to upload document");
+  } catch (err: unknown) {
+    const axiosErr = err as { response?: { status?: number; data?: { message?: string } } };
+    const serverMessage = axiosErr?.response?.data?.message;
+    const message =
+      typeof serverMessage === "string" && serverMessage.trim()
+        ? serverMessage
+        : axiosErr?.response?.status === 413
+          ? "PDF is too large to upload."
+          : "Failed to upload document";
+    toast(message);
   } finally {
     setUploading(false);
 

@@ -135,16 +135,16 @@ export default function PDFReader({ source }: PDFReaderProps) {
   } = useReadingSession(source.documentId, totalPages);
 
   // PDF loading state
-  const [pdfLoading, setPdfLoading] = useState(true);
-  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfLoading, setPdfLoading] = useState(!source.streamError && Boolean(source.pdfSource));
+  const [pdfError, setPdfError] = useState<string | null>(source.streamError ?? null);
 
   // Attach JWT auth header for PDF.js when streaming directly from a protected API URL
   const pdfDocumentOptions = useMemo(() => {
-    if (typeof source.pdfSource !== "string" || source.documentId === "demo") {
+    if (typeof source.pdfSource !== "string" || !source.pdfSource || source.documentId === "demo") {
       return undefined;
     }
     const token =
-      typeof window !== "undefined" ? localStorage.getItem("readable_token") : null;
+      typeof window !== "undefined" ? localStorage.getItem("readable_token")?.trim() : null;
     if (!token) {
       return undefined;
     }
@@ -2530,53 +2530,55 @@ export default function PDFReader({ source }: PDFReaderProps) {
                 </div>
               )}
 
-              <div
-                ref={pageContainerRef}
-                style={{
-                  position: "relative",
-                  boxShadow: "0 6px 24px rgba(0,0,0,0.18)",
-                  borderRadius: 6,
-                  overflow: "hidden",
-                  maxWidth: "100%",
-                }}
-              >
-                <Document
-                  file={source.pdfSource}
-                  options={pdfDocumentOptions}
-                  onLoadSuccess={(pdf) => {
-                    pdfDocRef.current = pdf;
-                    setNumPdfPages(pdf.numPages);
-                    setPdfLoading(false);
+              {source.pdfSource && (
+                <div
+                  ref={pageContainerRef}
+                  style={{
+                    position: "relative",
+                    boxShadow: "0 6px 24px rgba(0,0,0,0.18)",
+                    borderRadius: 6,
+                    overflow: "hidden",
+                    maxWidth: "100%",
                   }}
-                  onLoadError={(err) => {
-                    setPdfError(err.message);
-                    setPdfLoading(false);
-                  }}
-                  loading={null}
                 >
-                  <Page
-                    key={`pdf_page_${currentPage}`}
-                    pageNumber={currentPage}
-                    scale={settings.zoom / 100}
-                    renderTextLayer={true}
-                    renderAnnotationLayer={true}
-                    onLoadSuccess={(page) => {
-                      if (!pageText) {
-                        extractTextFromPdfPage(page)
-                          .then((txt) => {
-                            if (currentPageRef.current === page.pageNumber) {
-                              setPdfPageTextState({
-                                key: `${source.documentId}:${page.pageNumber}`,
-                                text: txt,
-                              });
-                            }
-                          })
-                          .catch(() => {});
-                      }
+                  <Document
+                    file={source.pdfSource}
+                    options={pdfDocumentOptions}
+                    onLoadSuccess={(pdf) => {
+                      pdfDocRef.current = pdf;
+                      setNumPdfPages(pdf.numPages);
+                      setPdfLoading(false);
                     }}
-                  />
-                </Document>
-              </div>
+                    onLoadError={(err) => {
+                      setPdfError(err.message);
+                      setPdfLoading(false);
+                    }}
+                    loading={null}
+                  >
+                    <Page
+                      key={`pdf_page_${currentPage}`}
+                      pageNumber={currentPage}
+                      scale={settings.zoom / 100}
+                      renderTextLayer={true}
+                      renderAnnotationLayer={true}
+                      onLoadSuccess={(page) => {
+                        if (!pageText) {
+                          extractTextFromPdfPage(page)
+                            .then((txt) => {
+                              if (currentPageRef.current === page.pageNumber) {
+                                setPdfPageTextState({
+                                  key: `${source.documentId}:${page.pageNumber}`,
+                                  text: txt,
+                                });
+                              }
+                            })
+                            .catch(() => {});
+                        }
+                      }}
+                    />
+                  </Document>
+                </div>
+              )}
             </div>
           )}
         </main>

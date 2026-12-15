@@ -25,6 +25,10 @@ export interface DocumentReaderSource {
    */
   pdfSource: string | ArrayBuffer;
   /**
+   * Optional error surfaced when the PDF binary stream is unavailable (e.g. 404).
+   */
+  streamError?: string;
+  /**
    * Structured page content extracted by Phase 2 pipeline.
    */
   extractedPages?: ExtractedPage[];
@@ -64,8 +68,17 @@ export async function resolveDocumentSource(
   }
 
   // Fetch document metadata from Phase 1
-  const docRes = await documentApi.getById(numId);
-  const doc = docRes.data?.data;
+  let doc;
+  try {
+    const docRes = await documentApi.getById(numId);
+    doc = docRes.data?.data;
+  } catch (err: unknown) {
+    const status = (err as { response?: { status?: number } })?.response?.status;
+    if (status === 401) {
+      throw new Error("Your session has expired or is invalid. Please log in again.");
+    }
+    throw err;
+  }
   if (!doc) {
     return null;
   }
@@ -88,6 +101,7 @@ export async function resolveDocumentSource(
   // so the Authorization: Bearer <token> header is attached via the axios interceptor.
   // Pass the binary ArrayBuffer directly to avoid blob URL fetch and revocation issues.
   let pdfSource: string | ArrayBuffer = `${API_BASE_URL}/documents/${doc.id}/stream`;
+  let streamError: string | undefined;
   try {
     const streamRes = await documentApi.getStream(numId);
     if (streamRes.data) {
@@ -104,8 +118,21 @@ export async function resolveDocumentSource(
         });
       }
     }
-  } catch {
-    // If stream fetch fails, fall back to relative stream endpoint
+  } catch (err: unknown) {
+    const status = (err as { response?: { status?: number } })?.response?.status;
+    if (status === 401) {
+      throw new Error("Your session has expired or is invalid. Please log in again.");
+    }
+    if (status === 404) {
+      pdfSource = "";
+      streamError =
+        "The PDF file for this document is missing from server storage. Please re-upload the PDF from your dashboard.";
+    } else if (status === 403) {
+      pdfSource = "";
+      streamError = "You do not have permission to view this PDF file.";
+    }
+    // For transient/stream conversion errors, keep pdfSource as the stream URL
+    // so PDFReader can retry via PDF.js with Authorization httpHeaders.
   }
 
   return {
@@ -113,6 +140,7 @@ export async function resolveDocumentSource(
     title: doc.title,
     fileName: doc.fileName,
     pdfSource,
+    ...(streamError ? { streamError } : {}),
     extractedPages,
     totalPages,
   };
