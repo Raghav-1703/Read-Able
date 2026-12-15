@@ -138,6 +138,23 @@ export default function PDFReader({ source }: PDFReaderProps) {
   const [pdfLoading, setPdfLoading] = useState(true);
   const [pdfError, setPdfError] = useState<string | null>(null);
 
+  // Attach JWT auth header for PDF.js when streaming directly from a protected API URL
+  const pdfDocumentOptions = useMemo(() => {
+    if (typeof source.pdfSource !== "string" || source.documentId === "demo") {
+      return undefined;
+    }
+    const token =
+      typeof window !== "undefined" ? localStorage.getItem("readable_token") : null;
+    if (!token) {
+      return undefined;
+    }
+    return {
+      httpHeaders: {
+        Authorization: `Bearer ${token}`,
+      },
+    };
+  }, [source.documentId, source.pdfSource]);
+
   // Ref to the page container
   const pageContainerRef = useRef<HTMLDivElement | null>(null);
   // Ref to the text container for calculating text offsets
@@ -2525,6 +2542,7 @@ export default function PDFReader({ source }: PDFReaderProps) {
               >
                 <Document
                   file={source.pdfSource}
+                  options={pdfDocumentOptions}
                   onLoadSuccess={(pdf) => {
                     pdfDocRef.current = pdf;
                     setNumPdfPages(pdf.numPages);
