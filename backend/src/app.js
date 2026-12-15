@@ -8,6 +8,9 @@ import { errorMiddleware } from "./shared/middleware/error.middleware.js";
 
 const app = express();
 
+// Trust Render / reverse-proxy headers (X-Forwarded-*)
+app.set("trust proxy", 1);
+
 // CORS — allow local dev and configured production frontend origins
 const allowedOrigins = [
   "http://localhost:5173",

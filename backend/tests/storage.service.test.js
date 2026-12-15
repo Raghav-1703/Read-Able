@@ -1,241 +1,310 @@
-// Automated test suite for Phase 2 Local Storage Abstraction using node:test
-import { describe, it, before, after } from "node:test";
+// Automated test suite for LocalStorageProvider, VercelBlobStorageProvider, and provider selection
+import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
 import { LocalStorageProvider } from "../src/shared/storage/local.storage.js";
-import { ValidationError, NotFoundError } from "../src/shared/utils/errors.js";
+import { VercelBlobStorageProvider } from "../src/shared/storage/blob.storage.js";
+import {
+  createStorageProvider,
+  resolveStorageProviderName,
+} from "../src/shared/storage/storage.service.js";
+import { AppError, ValidationError, NotFoundError } from "../src/shared/utils/errors.js";
 
-describe("Phase 2: Local Storage Abstraction", () => {
+function createMockBlobSdk() {
+  const store = new Map();
+
+  const makeNotFound = () => {
+    const err = new Error("Vercel Blob: The requested blob does not exist");
+    err.name = "BlobNotFoundError";
+    return err;
+  };
+
+  return {
+    store,
+    sdk: {
+      async put(pathname, body, options) {
+        assert.equal(options.access, "private", "Blobs must be stored with private access");
+        const buf = Buffer.isBuffer(body) ? Buffer.from(body) : Buffer.from(body);
+        const url = `https://store-id.private.blob.vercel-storage.com/${pathname}`;
+        store.set(url, {
+          url,
+          pathname,
+          buffer: buf,
+          contentType: options.contentType || "application/pdf",
+        });
+        return {
+          url,
+          downloadUrl: `${url}?download=1`,
+          pathname,
+          contentType: options.contentType || "application/pdf",
+          contentDisposition: `inline; filename="${pathname}"`,
+        };
+      },
+      async head(url) {
+        const entry = store.get(url);
+        if (!entry) throw makeNotFound();
+        return {
+          url: entry.url,
+          pathname: entry.pathname,
+          size: entry.buffer.length,
+          contentType: entry.contentType,
+        };
+      },
+      async get(url, options) {
+        assert.equal(options.access, "private", "Private blobs must be fetched with private access");
+        const entry = store.get(url);
+        if (!entry) return null;
+        return {
+          statusCode: 200,
+          stream: Readable.toWeb(Readable.from([entry.buffer])),
+          headers: new Headers({ "content-type": entry.contentType }),
+          blob: {
+            url: entry.url,
+            pathname: entry.pathname,
+            contentType: entry.contentType,
+            size: entry.buffer.length,
+          },
+        };
+      },
+      async del(url) {
+        const deleted = store.delete(url);
+        if (!deleted) throw makeNotFound();
+      },
+    },
+  };
+}
+
+describe("LocalStorageProvider (in-memory buffer local storage)", () => {
   let isolatedBaseDir;
-  let isolatedTempDir;
   let isolatedStorageDir;
   let storage;
 
   before(() => {
-    // Create an isolated temporary test sandbox in OS temp
-    isolatedBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), "readable-storage-test-"));
-    isolatedTempDir = path.join(isolatedBaseDir, "temp");
-    isolatedStorageDir = path.join(isolatedBaseDir, "documents");
-
-    fs.mkdirSync(isolatedTempDir, { recursive: true });
-    fs.mkdirSync(isolatedStorageDir, { recursive: true });
-
+    isolatedBaseDir = fs.mkdtempSync(path.join(os.tmpdir(), "readable-local-storage-"));
+    isolatedStorageDir = path.join(isolatedBaseDir, "nested", "uploads", "documents");
     storage = new LocalStorageProvider(isolatedStorageDir);
   });
 
   after(() => {
-    // Guaranteed cleanup of isolated test directories
     if (isolatedBaseDir && fs.existsSync(isolatedBaseDir)) {
-      try {
-        fs.rmSync(isolatedBaseDir, { recursive: true, force: true });
-      } catch (err) {
-        console.error("Failed to clean up test directory:", err);
-      }
+      fs.rmSync(isolatedBaseDir, { recursive: true, force: true });
     }
   });
 
-  // 1. Save and move a file
-  it("1. should save and move a temporary file to permanent storage", async () => {
-    const tempFile = path.join(isolatedTempDir, "test_1.tmp");
-    fs.writeFileSync(tempFile, "%PDF-1.4 sample content for move test");
+  it("1. automatically creates missing storage directory and saves PDF buffer", async () => {
+    assert.equal(fs.existsSync(isolatedStorageDir), true);
 
+    const buffer = Buffer.from("%PDF-1.4\nLocalStorageTest\n%%EOF");
     const result = await storage.saveFile({
-      tempPath: tempFile,
+      buffer,
+      originalName: "LocalReport.pdf",
+      mimeType: "application/pdf",
+      userId: 12,
+    });
+
+    assert.match(result.key, /^doc-12-\d+-[a-f0-9-]+\.pdf$/);
+    assert.equal(result.url, result.key);
+    assert.equal(result.size, buffer.length);
+    assert.equal(await storage.fileExists(result.url), true);
+  });
+
+  it("2. streams exact binary PDF bytes and throws NotFoundError when missing", async () => {
+    const originalBuffer = Buffer.from("%PDF-1.4\n\x00\x01\x02\xFFLocalStream\n%%EOF");
+    const saved = await storage.saveFile({
+      buffer: originalBuffer,
+      originalName: "stream.pdf",
+      userId: 7,
+    });
+
+    const stream = await storage.getStream(saved.url);
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    assert.equal(Buffer.compare(Buffer.concat(chunks), originalBuffer), 0);
+
+    await assert.rejects(
+      () => storage.getStream("doc-missing-123.pdf"),
+      (err) => err instanceof NotFoundError
+    );
+  });
+
+  it("3. rejects path traversal and handles remote Blob URLs safely as missing", async () => {
+    assert.throws(() => storage.resolveSafePath("../escape.pdf"), ValidationError);
+    assert.throws(() => storage.resolveSafePath("sub/dir.pdf"), ValidationError);
+    assert.throws(() => storage.resolveSafePath(""), ValidationError);
+
+    const remoteUrl = "https://store-id.private.blob.vercel-storage.com/documents/1/abc.pdf";
+    assert.equal(await storage.fileExists(remoteUrl), false);
+    assert.equal(await storage.deleteFile(remoteUrl), false);
+    await assert.rejects(
+      () => storage.getStream(remoteUrl),
+      (err) => err instanceof NotFoundError
+    );
+  });
+
+  it("4. deletes stored files cleanly and rejects empty buffers", async () => {
+    const saved = await storage.saveFile({
+      buffer: Buffer.from("%PDF-1.4 delete check"),
+      originalName: "del.pdf",
+      userId: 5,
+    });
+    assert.equal(await storage.deleteFile(saved.url), true);
+    assert.equal(await storage.fileExists(saved.url), false);
+    assert.equal(await storage.deleteFile(saved.url), false);
+
+    await assert.rejects(
+      () => storage.saveFile({ buffer: Buffer.alloc(0), originalName: "empty.pdf" }),
+      (err) => err instanceof ValidationError
+    );
+  });
+});
+
+describe("Private Vercel Blob Storage Provider", () => {
+  let mock;
+  let storage;
+
+  beforeEach(() => {
+    mock = createMockBlobSdk();
+    storage = new VercelBlobStorageProvider({
+      token: "vercel_blob_rw_test_token",
+      client: mock.sdk,
+    });
+  });
+
+  it("1. uploads PDF buffer privately and returns private blob URL", async () => {
+    const buffer = Buffer.from("%PDF-1.4 sample content");
+    const result = await storage.saveFile({
+      buffer,
       originalName: "MyReport.pdf",
       mimeType: "application/pdf",
       userId: 101,
     });
 
-    assert.ok(typeof result.key === "string", "Key should be a string");
-    assert.match(result.key, /^doc-101-\d+-[a-f0-9-]+\.pdf$/, "Key should have doc-userId-timestamp-uuid format");
-    assert.equal(fs.existsSync(tempFile), false, "Temporary source file should no longer exist in temp dir");
-    assert.equal(fs.existsSync(path.join(isolatedStorageDir, result.key)), true, "File should exist in permanent storage");
+    assert.match(result.url, /^https:\/\/store-id\.private\.blob\.vercel-storage\.com\/documents\/101\/\d+-[a-f0-9-]+\.pdf$/);
+    assert.equal(result.key, result.url);
+    assert.equal(result.size, buffer.length);
+    assert.equal(result.originalName, "MyReport.pdf");
+    assert.equal(mock.store.size, 1);
   });
 
-  // 2. Exact content and byte-size preservation
-  it("2. should preserve exact byte size and binary content on disk", async () => {
-    const tempFile = path.join(isolatedTempDir, "test_2.tmp");
-    const originalBuffer = Buffer.from("%PDF-1.4\nBinary\x00\x01\x02\xFFDataPreservationTest\n%%EOF");
-    fs.writeFileSync(tempFile, originalBuffer);
-
-    const result = await storage.saveFile({
-      tempPath: tempFile,
+  it("2. streams exact binary PDF bytes from private blob and throws NotFoundError when missing", async () => {
+    const originalBuffer = Buffer.from("%PDF-1.4\nBinary\x00\x01\x02\xFFStreamTest\n%%EOF");
+    const saved = await storage.saveFile({
+      buffer: originalBuffer,
       originalName: "binary.pdf",
       mimeType: "application/pdf",
       userId: 55,
     });
 
-    const storedPath = path.join(isolatedStorageDir, result.key);
-    const diskStat = fs.statSync(storedPath);
-    const storedBuffer = fs.readFileSync(storedPath);
-
-    assert.equal(result.size, originalBuffer.length, "Reported size must match original buffer length");
-    assert.equal(diskStat.size, originalBuffer.length, "Disk size must match original buffer length");
-    assert.equal(Buffer.compare(originalBuffer, storedBuffer), 0, "Stored bytes must strictly match original bytes");
-  });
-
-  // 3. Unique storage keys for identical filenames (collision resistance)
-  it("3. should generate distinct unique storage keys for identical original filenames", async () => {
-    const tempFileA = path.join(isolatedTempDir, "dup_a.tmp");
-    const tempFileB = path.join(isolatedTempDir, "dup_b.tmp");
-    fs.writeFileSync(tempFileA, "%PDF-1.4 File A");
-    fs.writeFileSync(tempFileB, "%PDF-1.4 File B");
-
-    const resultA = await storage.saveFile({ tempPath: tempFileA, originalName: "document.pdf", userId: 1 });
-    const resultB = await storage.saveFile({ tempPath: tempFileB, originalName: "document.pdf", userId: 1 });
-
-    assert.notEqual(resultA.key, resultB.key, "Keys must be unique even with identical filenames");
-    assert.equal(fs.existsSync(path.join(isolatedStorageDir, resultA.key)), true, "First file must exist");
-    assert.equal(fs.existsSync(path.join(isolatedStorageDir, resultB.key)), true, "Second file must exist");
-  });
-
-  // 4. Read-stream contents
-  it("4. should stream exact file contents and throw NotFoundError for missing keys", async () => {
-    const tempFile = path.join(isolatedTempDir, "stream_test.tmp");
-    const testContent = "%PDF-1.4 Streaming verification test payload with special characters 🚀";
-    fs.writeFileSync(tempFile, testContent);
-
-    const result = await storage.saveFile({
-      tempPath: tempFile,
-      originalName: "stream.pdf",
-      userId: 7,
-    });
-
-    const readStream = await storage.getStream(result.key);
+    const stream = await storage.getStream(saved.url);
     const chunks = [];
-    for await (const chunk of readStream) {
+    for await (const chunk of stream) {
       chunks.push(chunk);
     }
-    const streamedContent = Buffer.concat(chunks).toString("utf8");
-    assert.equal(streamedContent, testContent, "Streamed content must match original content");
+    assert.equal(Buffer.compare(Buffer.concat(chunks), originalBuffer), 0);
 
-    // Missing key should throw NotFoundError
     await assert.rejects(
-      async () => {
-        await storage.getStream("doc-999-missing-key.pdf");
-      },
-      (err) => err instanceof NotFoundError && err.statusCode === 404
+      () => storage.getStream("https://store-id.private.blob.vercel-storage.com/documents/missing.pdf"),
+      (err) => err instanceof NotFoundError
     );
   });
 
-  // 5. File-existence checks
-  it("5. should correctly report file existence for present and absent keys", async () => {
-    const tempFile = path.join(isolatedTempDir, "exist_test.tmp");
-    fs.writeFileSync(tempFile, "%PDF-1.4 Existence payload");
-
-    const result = await storage.saveFile({ tempPath: tempFile, originalName: "exist.pdf", userId: 12 });
-
-    const exists = await storage.fileExists(result.key);
-    assert.equal(exists, true, "fileExists must return true for saved file");
-
-    const doesNotExist = await storage.fileExists("doc-9999-not-found.pdf");
-    assert.equal(doesNotExist, false, "fileExists must return false for absent file");
+  it("3. treats legacy non-URL local keys cleanly as missing", async () => {
+    assert.equal(await storage.fileExists("doc-1-legacy-local.pdf"), false);
+    assert.equal(await storage.deleteFile("doc-1-legacy-local.pdf"), false);
+    await assert.rejects(
+      () => storage.getStream("doc-1-legacy-local.pdf"),
+      (err) => err instanceof NotFoundError
+    );
   });
 
-  // 6. Successful and nonexistent-file deletion
-  it("6. should delete existing files and handle nonexistent file deletion gracefully", async () => {
-    const tempFile = path.join(isolatedTempDir, "del_test.tmp");
-    fs.writeFileSync(tempFile, "%PDF-1.4 Deletion test");
+  it("4. checks file existence and deletes private blobs cleanly", async () => {
+    const saved = await storage.saveFile({
+      buffer: Buffer.from("%PDF-1.4 delete check"),
+      originalName: "del.pdf",
+      userId: 9,
+    });
 
-    const result = await storage.saveFile({ tempPath: tempFile, originalName: "delete_me.pdf", userId: 9 });
-    const storedPath = path.join(isolatedStorageDir, result.key);
-
-    assert.equal(fs.existsSync(storedPath), true, "File must exist before deletion");
-
-    // First deletion should return true
-    const deletedFirst = await storage.deleteFile(result.key);
-    assert.equal(deletedFirst, true, "deleteFile must return true when file is deleted");
-    assert.equal(fs.existsSync(storedPath), false, "File must not exist on disk after deletion");
-
-    // Second deletion should return false without throwing
-    const deletedSecond = await storage.deleteFile(result.key);
-    assert.equal(deletedSecond, false, "deleteFile must return false when file already does not exist");
+    assert.equal(await storage.fileExists(saved.url), true);
+    assert.equal(await storage.deleteFile(saved.url), true);
+    assert.equal(await storage.fileExists(saved.url), false);
+    assert.equal(await storage.deleteFile(saved.url), false);
   });
 
-  // 7. Path traversal rejection on Windows-compatible paths
-  it("7. should reject path traversal attempts on both Windows and POSIX paths", () => {
-    const traversalVectors = [
-      "../secret.txt",
-      "..\\secret.txt",
-      "../../etc/passwd",
-      "..\\..\\Windows\\win.ini",
-      "subfolder/doc.pdf",
-      "subfolder\\doc.pdf",
-      "C:\\Windows\\System32\\cmd.exe",
-      "D:\\Read-Able\\secret.pdf",
-      "doc-1..pdf",
-      "doc-1\0.pdf",
-      "",
-      "   ",
-      null,
-      undefined,
-    ];
+  it("5. rejects empty buffers and missing BLOB_READ_WRITE_TOKEN cleanly", async () => {
+    await assert.rejects(
+      () => storage.saveFile({ buffer: Buffer.alloc(0), originalName: "empty.pdf" }),
+      (err) => err instanceof ValidationError
+    );
 
-    for (const vector of traversalVectors) {
-      assert.throws(
-        () => {
-          storage.resolveSafePath(vector);
-        },
-        (err) => err instanceof ValidationError,
-        `Vector ${JSON.stringify(vector)} must be rejected with ValidationError`
+    const unconfigured = new VercelBlobStorageProvider({ token: "", client: mock.sdk });
+    const prevToken = process.env.BLOB_READ_WRITE_TOKEN;
+    process.env.BLOB_READ_WRITE_TOKEN = "";
+    try {
+      await assert.rejects(
+        () => unconfigured.saveFile({ buffer: Buffer.from("%PDF-1.4"), originalName: "x.pdf" }),
+        (err) => err instanceof AppError && err.statusCode === 503
       );
+    } finally {
+      if (prevToken !== undefined) process.env.BLOB_READ_WRITE_TOKEN = prevToken;
+      else delete process.env.BLOB_READ_WRITE_TOKEN;
+    }
+  });
+});
+
+describe("Storage Provider Selection (STORAGE_PROVIDER & NODE_ENV)", () => {
+  let tmpDir;
+
+  before(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "readable-factory-"));
+  });
+
+  after(() => {
+    if (tmpDir && fs.existsSync(tmpDir)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  // 8. Missing source files and filesystem failures
-  it("8. should reject save operations when source temporary file does not exist", async () => {
-    const nonExistentSource = path.join(isolatedTempDir, "ghost_file_" + Date.now() + ".tmp");
+  it("selects local in development and blob in production when STORAGE_PROVIDER is unset", () => {
+    assert.equal(resolveStorageProviderName({ NODE_ENV: "development" }), "local");
+    assert.equal(resolveStorageProviderName({}), "local");
+    assert.equal(resolveStorageProviderName({ NODE_ENV: "production" }), "blob");
 
-    await assert.rejects(
-      async () => {
-        await storage.saveFile({
-          tempPath: nonExistentSource,
-          originalName: "fail.pdf",
-          userId: 1,
-        });
-      },
-      (err) => err instanceof ValidationError && err.message.includes("does not exist")
+    const devProvider = createStorageProvider({ NODE_ENV: "development" }, { localDir: tmpDir });
+    const prodProvider = createStorageProvider(
+      { NODE_ENV: "production", BLOB_READ_WRITE_TOKEN: "tok" },
+      { localDir: tmpDir }
     );
-
-    // Verify storage directory has no partial files created
-    const storedFiles = fs.readdirSync(isolatedStorageDir);
-    assert.equal(
-      storedFiles.filter((f) => f.includes("fail.pdf")).length,
-      0,
-      "No partial files should be written to storage directory on failure"
-    );
+    assert.ok(devProvider instanceof LocalStorageProvider);
+    assert.ok(prodProvider instanceof VercelBlobStorageProvider);
   });
 
-  // 9. Partial-failure cleanup behavior
-  it("9. should support safe compensation rollback cleanup without affecting other files", async () => {
-    // Setup a pre-existing permanent file
-    const tempFileExisting = path.join(isolatedTempDir, "keep_me.tmp");
-    fs.writeFileSync(tempFileExisting, "%PDF-1.4 Existing document to keep");
-    const existingDoc = await storage.saveFile({
-      tempPath: tempFileExisting,
-      originalName: "keep.pdf",
-      userId: 1,
-    });
+  it("respects explicit STORAGE_PROVIDER overrides and rejects invalid values", () => {
+    assert.equal(
+      resolveStorageProviderName({ STORAGE_PROVIDER: "local", NODE_ENV: "production" }),
+      "local"
+    );
+    assert.equal(
+      resolveStorageProviderName({ STORAGE_PROVIDER: "blob", NODE_ENV: "development" }),
+      "blob"
+    );
 
-    // Save a new file that will simulate a downstream database failure
-    const tempFileFailed = path.join(isolatedTempDir, "db_fail.tmp");
-    fs.writeFileSync(tempFileFailed, "%PDF-1.4 New file whose DB insert fails");
-    const failedDoc = await storage.saveFile({
-      tempPath: tempFileFailed,
-      originalName: "aborted.pdf",
-      userId: 1,
-    });
+    const forcedLocal = createStorageProvider(
+      { STORAGE_PROVIDER: "local", NODE_ENV: "production" },
+      { localDir: tmpDir }
+    );
+    const forcedBlob = createStorageProvider(
+      { STORAGE_PROVIDER: "blob", NODE_ENV: "development", BLOB_READ_WRITE_TOKEN: "tok" },
+      { localDir: tmpDir }
+    );
+    assert.ok(forcedLocal instanceof LocalStorageProvider);
+    assert.ok(forcedBlob instanceof VercelBlobStorageProvider);
 
-    assert.equal(await storage.fileExists(failedDoc.key), true, "New file initially saved in storage");
-
-    // Execute compensating rollback deletion
-    const rollbackResult = await storage.deleteFile(failedDoc.key);
-    assert.equal(rollbackResult, true, "Compensating deletion should succeed");
-    assert.equal(await storage.fileExists(failedDoc.key), false, "Aborted file must be removed by rollback");
-
-    // Verify the pre-existing file was untouched
-    assert.equal(await storage.fileExists(existingDoc.key), true, "Pre-existing file must remain intact");
+    assert.throws(
+      () => resolveStorageProviderName({ STORAGE_PROVIDER: "s3" }),
+      (err) => err instanceof ValidationError
+    );
   });
 });

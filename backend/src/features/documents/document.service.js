@@ -1,10 +1,8 @@
 // Contains business logic for document operations like file processing, storage, and metadata management
 import crypto from "crypto";
-import fs from "fs";
 import prisma from "../../config/database.js";
 import { NotFoundError, ForbiddenError } from "../../shared/utils/errors.js";
 import storageService from "../../shared/storage/storage.service.js";
-import { safelyDeleteFile } from "../../shared/middleware/upload.middleware.js";
 import { invalidateDocumentContent } from "./extraction/document-extraction.service.js";
 import readingProgressService from "../reading/reading.service.js";
 
@@ -46,8 +44,8 @@ export const createDocumentFromFile = async ({ userId, file, title }) => {
     (title && typeof title === "string" && title.trim()) ||
     (file.originalname ? file.originalname.replace(/\.[^/.]+$/, "") : "Untitled Document");
 
-  // Compute SHA-256 of the file buffer BEFORE storing to S3 or starting processing pipeline
-  const fileBuffer = await fs.promises.readFile(file.path);
+  // Compute SHA-256 of the in-memory file buffer BEFORE storing to Vercel Blob
+  const fileBuffer = file.buffer;
   const contentHash = crypto.createHash("sha256").update(fileBuffer).digest("hex");
 
   // Check for duplicate document for this user by contentHash first
@@ -65,32 +63,68 @@ export const createDocumentFromFile = async ({ userId, file, title }) => {
         userId,
         contentHash: null,
         fileName: file.originalname,
-        fileSize: file.size,
+        fileSize: fileBuffer.length,
       },
     });
   }
 
-  // If a duplicate match is found: do NOT create row, do NOT upload to S3, do NOT extract
+  // If a duplicate match is found: reuse it when the stored PDF blob still exists;
+  // otherwise upload the PDF to private Vercel Blob storage and update the existing record's fileUrl.
   if (existing) {
-    await safelyDeleteFile(file.path);
+    const filePresent = existing.fileUrl ? await storageService.fileExists(existing.fileUrl) : false;
 
-    const updated = await prisma.document.update({
-      where: { id: existing.id },
-      data: {
-        lastUploadedAt: new Date(),
-        contentHash: existing.contentHash || contentHash,
-      },
+    if (filePresent) {
+      const updated = await prisma.document.update({
+        where: { id: existing.id },
+        data: {
+          lastUploadedAt: new Date(),
+          contentHash: existing.contentHash || contentHash,
+        },
+      });
+
+      return {
+        ...updated,
+        duplicate: true,
+      };
+    }
+
+    const restoredStorage = await storageService.saveFile({
+      buffer: fileBuffer,
+      originalName: file.originalname,
+      mimeType: file.mimetype,
+      userId,
     });
 
-    return {
-      ...updated,
-      duplicate: true,
-    };
+    try {
+      const updated = await prisma.document.update({
+        where: { id: existing.id },
+        data: {
+          fileUrl: restoredStorage.url,
+          fileSize: restoredStorage.size,
+          fileName: restoredStorage.originalName,
+          mimeType: restoredStorage.mimeType,
+          lastUploadedAt: new Date(),
+          contentHash: existing.contentHash || contentHash,
+        },
+      });
+
+      return {
+        ...updated,
+        duplicate: false,
+      };
+    } catch (dbError) {
+      try {
+        await storageService.deleteFile(restoredStorage.url);
+      } catch (cleanupErr) {
+        console.error("Critical: Failed to clean up blob after database error:", cleanupErr);
+      }
+      throw dbError;
+    }
   }
 
-  // Save the temporary file into permanent storage using the storage abstraction
+  // Save the in-memory PDF buffer into private Vercel Blob storage
   const storageResult = await storageService.saveFile({
-    tempPath: file.path,
+    buffer: fileBuffer,
     originalName: file.originalname,
     mimeType: file.mimetype,
     userId,
@@ -103,7 +137,7 @@ export const createDocumentFromFile = async ({ userId, file, title }) => {
         fileName: storageResult.originalName,
         fileSize: storageResult.size,
         mimeType: storageResult.mimeType,
-        s3Key: storageResult.key,
+        fileUrl: storageResult.url,
         userId,
         contentHash,
         lastUploadedAt: new Date(),
@@ -115,21 +149,21 @@ export const createDocumentFromFile = async ({ userId, file, title }) => {
       duplicate: false,
     };
   } catch (dbError) {
-    // Compensating rollback: delete newly saved physical file if DB persistence fails
+    // Compensating rollback: delete newly saved blob if DB persistence fails
     try {
-      await storageService.deleteFile(storageResult.key);
+      await storageService.deleteFile(storageResult.url);
     } catch (cleanupErr) {
-      console.error("Critical: Failed to clean up storage file after database error:", cleanupErr);
+      console.error("Critical: Failed to clean up blob after database error:", cleanupErr);
     }
     throw dbError;
   }
 };
 
 export const createDocument = async (userId, data) => {
-  const { title, fileName, fileSize, mimeType, s3Key } = data;
+  const { title, fileName, fileSize, mimeType, fileUrl } = data;
   const docFileName = fileName || title || "untitled.pdf";
   const docTitle = title || fileName || "Untitled Document";
-  const docS3Key = s3Key || `doc-${userId}-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  const docFileUrl = fileUrl || `doc-${userId}-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const docSize = typeof fileSize === "number" ? fileSize : 0;
   const docMime = mimeType || "application/octet-stream";
 
@@ -139,7 +173,7 @@ export const createDocument = async (userId, data) => {
       fileName: docFileName,
       fileSize: docSize,
       mimeType: docMime,
-      s3Key: docS3Key,
+      fileUrl: docFileUrl,
       userId,
     },
   });
@@ -189,12 +223,12 @@ export const deleteDocument = async (id, userId) => {
     });
   });
 
-  // Clean up physical file from storage (best-effort, never fails DB deletion)
-  if (document.s3Key) {
+  // Clean up private blob from Vercel Blob storage (best-effort, never fails DB deletion)
+  if (document.fileUrl) {
     try {
-      await storageService.deleteFile(document.s3Key);
+      await storageService.deleteFile(document.fileUrl);
     } catch (err) {
-      console.error(`Failed to clean up storage file for key ${document.s3Key}:`, err);
+      console.error(`Failed to clean up blob for url ${document.fileUrl}:`, err);
     }
   }
 

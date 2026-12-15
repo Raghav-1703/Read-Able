@@ -6,11 +6,16 @@ import { UnauthorizedError } from "../utils/errors.js";
 export const authenticate = (req, res, next) => {
   const authHeader = req.headers.authorization;
 
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  if (!authHeader || typeof authHeader !== "string") {
     return next(new UnauthorizedError("No token provided"));
   }
 
-  const token = authHeader.split(" ")[1];
+  const match = authHeader.trim().match(/^Bearer\s+(.+)$/i);
+  const token = match ? match[1].trim() : "";
+
+  if (!token) {
+    return next(new UnauthorizedError("No token provided"));
+  }
 
   try {
     const decoded = jwt.verify(token, config.jwtSecret);

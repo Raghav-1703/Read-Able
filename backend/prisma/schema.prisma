@@ -34,7 +34,7 @@ model Document {
   id        Int            @id @default(autoincrement())
   title     String
   fileName  String
-  s3Key     String         @unique
+  fileUrl   String         @unique
   fileSize  Int
   mimeType  String
   status    DocumentStatus @default(UPLOADED)

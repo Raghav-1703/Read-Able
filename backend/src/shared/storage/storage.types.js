@@ -1,27 +1,28 @@
-// JSDoc type definitions defining the unified StorageProvider contract for local and future S3 storage
+// JSDoc type definitions defining the StorageProvider contract for private Vercel Blob storage
+
 /**
  * @typedef {Object} SaveFileOptions
- * @property {string} tempPath - Absolute path to the validated temporary file
- * @property {string} originalName - Original filename from the client (e.g. "my-doc.pdf")
- * @property {string} [mimeType] - Validated MIME type (e.g. "application/pdf")
- * @property {number|string} [userId] - Optional authenticated user ID for key prefixing
+ * @property {Buffer} buffer - In-memory file buffer from Multer memoryStorage
+ * @property {string} originalName - Original filename from client
+ * @property {string} [mimeType] - Validated MIME type
+ * @property {number|string} [userId] - Owner user ID
  */
 
 /**
  * @typedef {Object} SaveFileResult
- * @property {string} key - Unique generated storage key (e.g. "doc-1-1729000000000-uuid.pdf")
- * @property {number} size - File size in bytes verified on disk
- * @property {string} originalName - Original filename
+ * @property {string} key - Stored private Vercel Blob URL
+ * @property {string} url - Private Vercel Blob URL
+ * @property {string} pathname - Pathname inside the Blob store
+ * @property {number} size - File size in bytes
+ * @property {string} originalName - Original client filename
  * @property {string} mimeType - MIME type
  */
 
 /**
  * @typedef {Object} StorageProvider
  * @property {(options: SaveFileOptions) => Promise<SaveFileResult>} saveFile
- * @property {(key: string) => Promise<import("fs").ReadStream>} getStream
- * @property {(key: string) => Promise<boolean>} fileExists
- * @property {(key: string) => Promise<boolean>} deleteFile
- * @property {(key: string) => string} resolveSafePath
+ * @property {(fileUrl: string) => Promise<import("stream").Readable>} getStream
+ * @property {(fileUrl: string) => Promise<boolean>} fileExists
+ * @property {(fileUrl: string) => Promise<boolean>} deleteFile
  */
-
 export {};

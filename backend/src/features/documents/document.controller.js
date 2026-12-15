@@ -2,7 +2,6 @@
 import * as documentService from "./document.service.js";
 import * as extractionService from "./extraction/document-extraction.service.js";
 import { sendSuccess } from "../../shared/utils/response.js";
-import { safelyDeleteFile } from "../../shared/middleware/upload.middleware.js";
 import storageService from "../../shared/storage/storage.service.js";
 import { NotFoundError } from "../../shared/utils/errors.js";
 import path from "node:path";
@@ -54,9 +53,6 @@ export const createDocument = async (req, res, next) => {
     const document = await documentService.createDocument(req.user.id, req.body);
     sendSuccess(res, document, "Document created successfully", 201);
   } catch (err) {
-    if (req.file?.path) {
-      await safelyDeleteFile(req.file.path);
-    }
     next(err);
   }
 };
@@ -94,16 +90,18 @@ export const streamDocument = async (req, res, next) => {
       req.user.id
     );
 
-    // Check that the actual PDF exists on disk.
-    const exists = await storageService.fileExists(document.s3Key);
+    // Check that the PDF exists in private Vercel Blob storage.
+    const exists = await storageService.fileExists(document.fileUrl);
 
     if (!exists) {
-      throw new NotFoundError("Document file not found on server");
+      throw new NotFoundError("Document file not found in storage. Please re-upload this PDF.");
     }
 
-    const stream = await storageService.getStream(document.s3Key);
+    const stream = await storageService.getStream(document.fileUrl);
 
     res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader(
       "Content-Disposition",
       `inline; filename="${path.basename(document.fileName).replace(/["\r\n]/g, "")}"`

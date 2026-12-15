@@ -1,46 +1,18 @@
-// Configures Multer for safe temporary file uploads with strict size and type enforcement
+// Configures Multer with in-memory buffering (no local disk writes) and strict PDF validation
 import multer from "multer";
 import path from "path";
-import fs from "fs";
-import crypto from "crypto";
 import { ValidationError } from "../utils/errors.js";
 import { validateUploadedPdf } from "../../features/documents/document.validation.js";
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MiB
-const UPLOAD_TEMP_DIR = path.resolve(process.cwd(), "uploads", "temp");
 
-// Ensure temporary upload directory exists
-if (!fs.existsSync(UPLOAD_TEMP_DIR)) {
-  fs.mkdirSync(UPLOAD_TEMP_DIR, { recursive: true });
-}
-
-export const safelyDeleteFile = async (filePath) => {
-  if (!filePath) return;
-  try {
-    await fs.promises.unlink(filePath);
-  } catch (err) {
-    if (err.code !== "ENOENT") {
-      console.error("Failed to clean up temporary file:", err);
-    }
-  }
-};
-
-// Disk storage using strictly generated unique identifiers, never client filenames
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, UPLOAD_TEMP_DIR);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = `tmp-${Date.now()}-${crypto.randomUUID()}.tmp`;
-    cb(null, uniqueSuffix);
-  },
-});
+const storage = multer.memoryStorage();
 
 const fileFilter = (req, file, cb) => {
   const ext = path.extname(file.originalname || "").toLowerCase();
   const mime = (file.mimetype || "").toLowerCase();
 
-  // Basic client-side metadata check before writing to disk
+  // Basic client-side metadata check before buffering full upload
   if (ext !== ".pdf" || (mime !== "application/pdf" && mime !== "application/x-pdf")) {
     return cb(new ValidationError("Only PDF files (.pdf) are allowed"));
   }
@@ -58,7 +30,7 @@ const upload = multer({
 });
 
 /**
- * Middleware handling multipart/form-data file uploads.
+ * Middleware handling multipart/form-data file uploads in memory.
  * If request is application/json or non-multipart, skips Multer to preserve existing JSON metadata endpoints.
  */
 export const uploadDocumentMiddleware = (req, res, next) => {
@@ -90,13 +62,11 @@ export const uploadDocumentMiddleware = (req, res, next) => {
       return next(new ValidationError("File is required. Please upload a PDF file using field name 'file'"));
     }
 
-    // Deep server-side validation (content signature check)
+    // Deep server-side validation (content signature check on in-memory buffer)
     try {
       await validateUploadedPdf(req.file);
       next();
     } catch (validationErr) {
-      // Clean up temporary file immediately on validation rejection
-      await safelyDeleteFile(req.file.path);
       next(validationErr);
     }
   });

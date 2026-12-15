@@ -1,15 +1,18 @@
-// Local filesystem implementation of the StorageProvider interface with path traversal protection
+// Local filesystem implementation of the StorageProvider interface (for local development)
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+import { fileURLToPath } from "url";
 import { NotFoundError, ValidationError } from "../utils/errors.js";
 
-const DEFAULT_DOCUMENTS_DIR = path.resolve(process.cwd(), "uploads", "documents");
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_DOCUMENTS_DIR = path.resolve(__dirname, "../../../uploads/documents");
 const SAFE_KEY_REGEX = /^[a-zA-Z0-9_\-\.]+$/;
 
 export class LocalStorageProvider {
   /**
-   * @param {string} [storageDir] - Root directory for permanent file storage
+   * @param {string} [storageDir] - Directory for local PDF storage (defaults to backend/uploads/documents)
    */
   constructor(storageDir = DEFAULT_DOCUMENTS_DIR) {
     this.storageDir = path.resolve(storageDir);
@@ -17,7 +20,7 @@ export class LocalStorageProvider {
   }
 
   /**
-   * Ensures the storage root directory exists
+   * Ensures the local storage directory exists.
    * @private
    */
   _ensureDirectory() {
@@ -27,7 +30,7 @@ export class LocalStorageProvider {
   }
 
   /**
-   * Generates a collision-resistant unique storage key
+   * Generates a collision-resistant unique storage key.
    * @param {Object} params
    * @param {string} [params.originalName]
    * @param {number|string} [params.userId]
@@ -40,7 +43,7 @@ export class LocalStorageProvider {
   }
 
   /**
-   * Resolves a key to an absolute filesystem path and guarantees path traversal protection
+   * Resolves a key to an absolute path inside storageDir with path traversal protection.
    * @param {string} key
    * @returns {string}
    */
@@ -51,15 +54,16 @@ export class LocalStorageProvider {
 
     const trimmedKey = key.trim();
 
-    // Key must only consist of alphanumeric characters, hyphens, underscores, and dots
     if (!SAFE_KEY_REGEX.test(trimmedKey) || trimmedKey.includes("..")) {
       throw new ValidationError("Invalid storage key: path traversal attempt detected");
     }
 
     const resolvedPath = path.resolve(this.storageDir, trimmedKey);
 
-    // Strict containment check: resolved path must be directly inside storageDir
-    if (path.dirname(resolvedPath) !== this.storageDir || !resolvedPath.startsWith(this.storageDir)) {
+    if (
+      path.dirname(resolvedPath) !== this.storageDir ||
+      !resolvedPath.startsWith(this.storageDir)
+    ) {
       throw new ValidationError("Invalid storage key: path traversal attempt detected");
     }
 
@@ -67,72 +71,42 @@ export class LocalStorageProvider {
   }
 
   /**
-   * Moves a temporary file into permanent storage under a generated key
+   * Saves an in-memory PDF buffer to local disk using the same contract as VercelBlobStorageProvider.
    * @param {import("./storage.types.js").SaveFileOptions} options
    * @returns {Promise<import("./storage.types.js").SaveFileResult>}
    */
-  async saveFile({ tempPath, originalName, mimeType = "application/pdf", userId }) {
-    if (!tempPath || typeof tempPath !== "string") {
-      throw new ValidationError("Source temporary file path is required");
+  async saveFile({ buffer, originalName, mimeType = "application/pdf", userId }) {
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      throw new ValidationError("Uploaded file buffer is empty or invalid");
     }
 
-    // Verify source temporary file exists
-    try {
-      await fs.promises.access(tempPath, fs.constants.R_OK);
-    } catch {
-      throw new ValidationError("Source temporary file does not exist or is not readable");
-    }
+    this._ensureDirectory();
 
     const key = this.generateKey({ originalName, userId });
     const targetPath = this.resolveSafePath(key);
 
-    // Move file atomically; fall back to copy+unlink across different filesystems (EXDEV)
-    try {
-      await fs.promises.rename(tempPath, targetPath);
-    } catch (renameErr) {
-      if (renameErr.code === "EXDEV") {
-        await fs.promises.copyFile(tempPath, targetPath);
-        await fs.promises.unlink(tempPath);
-      } else {
-        throw renameErr;
-      }
-    }
-
-    // Verify written file size on disk
+    await fs.promises.writeFile(targetPath, buffer);
     const stat = await fs.promises.stat(targetPath);
 
     return {
       key,
+      url: key,
+      pathname: key,
       size: stat.size,
       originalName: originalName || key,
-      mimeType,
+      mimeType: mimeType || "application/pdf",
     };
   }
 
   /**
-   * Returns a readable stream for a stored file
-   * @param {string} key
-   * @returns {Promise<import("fs").ReadStream>}
-   */
-  async getStream(key) {
-    const targetPath = this.resolveSafePath(key);
-    const exists = await this.fileExists(key);
-
-    if (!exists) {
-      throw new NotFoundError("File not found in storage");
-    }
-
-    return fs.createReadStream(targetPath);
-  }
-
-  /**
-   * Checks whether a file exists in storage
-   * @param {string} key
+   * Checks whether a stored PDF exists on local disk.
+   * Returns false safely for missing files or non-local keys (such as remote Blob URLs).
+   * @param {string} fileUrl
    * @returns {Promise<boolean>}
    */
-  async fileExists(key) {
+  async fileExists(fileUrl) {
     try {
-      const targetPath = this.resolveSafePath(key);
+      const targetPath = this.resolveSafePath(fileUrl);
       await fs.promises.access(targetPath, fs.constants.F_OK);
       return true;
     } catch {
@@ -141,12 +115,38 @@ export class LocalStorageProvider {
   }
 
   /**
-   * Deletes a file from storage by key
-   * @param {string} key
-   * @returns {Promise<boolean>} - Returns true if file was deleted, false if file did not exist
+   * Returns a readable file stream for a stored local PDF.
+   * @param {string} fileUrl
+   * @returns {Promise<import("stream").Readable>}
    */
-  async deleteFile(key) {
-    const targetPath = this.resolveSafePath(key);
+  async getStream(fileUrl) {
+    let targetPath;
+    try {
+      targetPath = this.resolveSafePath(fileUrl);
+    } catch {
+      throw new NotFoundError("File not found in storage");
+    }
+
+    const exists = await this.fileExists(fileUrl);
+    if (!exists) {
+      throw new NotFoundError("File not found in storage");
+    }
+
+    return fs.createReadStream(targetPath);
+  }
+
+  /**
+   * Deletes a locally stored PDF file.
+   * @param {string} fileUrl
+   * @returns {Promise<boolean>}
+   */
+  async deleteFile(fileUrl) {
+    let targetPath;
+    try {
+      targetPath = this.resolveSafePath(fileUrl);
+    } catch {
+      return false;
+    }
 
     try {
       await fs.promises.unlink(targetPath);

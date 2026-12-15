@@ -4,15 +4,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
+import { Readable } from "node:stream";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
 const { default: prisma } = await import("../src/config/database.js");
-const { default: storageService, LocalStorageProvider } = await import(
+const { default: storageService } = await import(
   "../src/shared/storage/storage.service.js"
 );
 const { normalizeText, extractParagraphs } = await import(
@@ -229,8 +228,7 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
   // 3. Document Extraction Pipeline & Service Tests
   // -------------------------------------------------------------------------
   describe("Extraction Service & Storage Integration", () => {
-    let isolatedBaseDir;
-    let isolatedStorageDir;
+    const mockBlobs = new Map();
     let originalGetStream;
     let originalFileExists;
     let originalFindUnique;
@@ -239,14 +237,6 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
     let originalTransaction;
 
     before(() => {
-      isolatedBaseDir = fs.mkdtempSync(
-        path.join(os.tmpdir(), "readable-phase2-test-")
-      );
-      isolatedStorageDir = path.join(isolatedBaseDir, "documents");
-      fs.mkdirSync(isolatedStorageDir, { recursive: true });
-
-      const testProvider = new LocalStorageProvider(isolatedStorageDir);
-
       originalGetStream = storageService.getStream;
       originalFileExists = storageService.fileExists;
       originalFindUnique = prisma.document.findUnique.bind(prisma.document);
@@ -254,8 +244,11 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
       originalDocumentPage = prisma.documentPage;
       originalTransaction = prisma.$transaction.bind(prisma);
 
-      storageService.getStream = (key) => testProvider.getStream(key);
-      storageService.fileExists = (key) => testProvider.fileExists(key);
+      storageService.getStream = async (fileUrl) => {
+        if (!mockBlobs.has(fileUrl)) throw new NotFoundError("File not found in storage");
+        return Readable.from([mockBlobs.get(fileUrl)]);
+      };
+      storageService.fileExists = async (fileUrl) => mockBlobs.has(fileUrl);
     });
 
     after(() => {
@@ -265,19 +258,16 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
       prisma.document.update = originalDocumentUpdate;
       prisma.documentPage = originalDocumentPage;
       prisma.$transaction = originalTransaction;
-
-      if (isolatedBaseDir && fs.existsSync(isolatedBaseDir)) {
-        fs.rmSync(isolatedBaseDir, { recursive: true, force: true });
-      }
+      mockBlobs.clear();
     });
 
     it("extracts document from storage, caches result, and sets status to PROCESSED", async () => {
-      const testKey = "doc-test-extraction-1.pdf";
+      const testUrl = "https://store-id.private.blob.vercel-storage.com/documents/doc-test-extraction-1.pdf";
       const pdfBytes = createTestPdf([
         "Chapter 1\nIntroduction to ReadAble",
         "Chapter 2\nAdvanced Reading Features",
       ]);
-      fs.writeFileSync(path.join(isolatedStorageDir, testKey), pdfBytes);
+      mockBlobs.set(testUrl, pdfBytes);
 
       let docStatus = "UPLOADED";
       let docPages = [];
@@ -286,7 +276,7 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
         id: 101,
         title: "Test Doc",
         fileName: "test.pdf",
-        s3Key: testKey,
+        fileUrl: testUrl,
         fileSize: pdfBytes.length,
         mimeType: "application/pdf",
         userId: 1,
@@ -337,7 +327,7 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
         id: 102,
         title: "Missing File Doc",
         fileName: "missing.pdf",
-        s3Key: "non-existent-key.pdf",
+        fileUrl: "https://store-id.private.blob.vercel-storage.com/documents/non-existent.pdf",
         userId: 1,
         status: "UPLOADED",
       };
@@ -361,18 +351,15 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
     });
 
     it("records status FAILED when stored PDF is corrupted", async () => {
-      const corruptedKey = "doc-corrupted.pdf";
-      fs.writeFileSync(
-        path.join(isolatedStorageDir, corruptedKey),
-        Buffer.from("corrupted not a valid pdf header")
-      );
+      const corruptedUrl = "https://store-id.private.blob.vercel-storage.com/documents/doc-corrupted.pdf";
+      mockBlobs.set(corruptedUrl, Buffer.from("corrupted not a valid pdf header"));
 
       let docStatus = "UPLOADED";
       const mockDoc = {
         id: 103,
         title: "Corrupted Doc",
         fileName: "corrupt.pdf",
-        s3Key: corruptedKey,
+        fileUrl: corruptedUrl,
         userId: 1,
         status: "UPLOADED",
       };
@@ -420,7 +407,7 @@ describe("Phase 2: Document Text Extraction Pipeline", () => {
         id: 201,
         title: "Owner Doc",
         fileName: "owner.pdf",
-        s3Key: "owner-key.pdf",
+        fileUrl: "https://store-id.private.blob.vercel-storage.com/documents/owner.pdf",
         userId: 99, // Owned by user 99
       };
 

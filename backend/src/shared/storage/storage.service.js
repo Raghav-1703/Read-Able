@@ -1,8 +1,50 @@
-// Unified storage service facade delegating to the LocalStorageProvider
+// Unified storage service facade selecting LocalStorageProvider or VercelBlobStorageProvider
 import { LocalStorageProvider } from "./local.storage.js";
+import { VercelBlobStorageProvider } from "./blob.storage.js";
+import { ValidationError } from "../utils/errors.js";
 
-// Initialize default storage provider (LocalStorageProvider)
-const defaultProvider = new LocalStorageProvider();
+/**
+ * Resolves the storage provider name from STORAGE_PROVIDER and NODE_ENV:
+ * - "local" -> LocalStorageProvider
+ * - "blob"  -> VercelBlobStorageProvider
+ * - unset   -> "blob" when NODE_ENV=production, otherwise "local"
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {"local" | "blob"}
+ */
+export const resolveStorageProviderName = (env = process.env) => {
+  const explicit = (env.STORAGE_PROVIDER || "").trim().toLowerCase();
+  if (explicit === "local" || explicit === "blob") {
+    return explicit;
+  }
+  if (explicit) {
+    throw new ValidationError(
+      `Invalid STORAGE_PROVIDER '${env.STORAGE_PROVIDER}'. Expected 'local' or 'blob'.`
+    );
+  }
+
+  const nodeEnv = (env.NODE_ENV || "").trim().toLowerCase();
+  return nodeEnv === "production" ? "blob" : "local";
+};
+
+/**
+ * Instantiates the active storage provider for the given environment.
+ * @param {Record<string, string | undefined>} [env]
+ * @param {{ localDir?: string, blobClient?: Object }} [options]
+ * @returns {LocalStorageProvider | VercelBlobStorageProvider}
+ */
+export const createStorageProvider = (env = process.env, options = {}) => {
+  const providerName = resolveStorageProviderName(env);
+  if (providerName === "blob") {
+    return new VercelBlobStorageProvider({
+      token: env.BLOB_READ_WRITE_TOKEN,
+      client: options.blobClient,
+    });
+  }
+  return new LocalStorageProvider(options.localDir);
+};
+
+const defaultProvider = createStorageProvider();
 
 export const storageService = {
   /**
@@ -12,29 +54,29 @@ export const storageService = {
   saveFile: (options) => defaultProvider.saveFile(options),
 
   /**
-   * @param {string} key
-   * @returns {Promise<import("fs").ReadStream>}
+   * @param {string} fileUrl
+   * @returns {Promise<import("stream").Readable>}
    */
-  getStream: (key) => defaultProvider.getStream(key),
+  getStream: (fileUrl) => defaultProvider.getStream(fileUrl),
 
   /**
-   * @param {string} key
+   * @param {string} fileUrl
    * @returns {Promise<boolean>}
    */
-  fileExists: (key) => defaultProvider.fileExists(key),
+  fileExists: (fileUrl) => defaultProvider.fileExists(fileUrl),
 
   /**
-   * @param {string} key
+   * @param {string} fileUrl
    * @returns {Promise<boolean>}
    */
-  deleteFile: (key) => defaultProvider.deleteFile(key),
+  deleteFile: (fileUrl) => defaultProvider.deleteFile(fileUrl),
 
   /**
-   * @param {string} key
-   * @returns {string}
+   * @returns {"local" | "blob"}
    */
-  resolveSafePath: (key) => defaultProvider.resolveSafePath(key),
+  getProviderName: () =>
+    defaultProvider instanceof VercelBlobStorageProvider ? "blob" : "local",
 };
 
-export { LocalStorageProvider };
+export { LocalStorageProvider, VercelBlobStorageProvider };
 export default storageService;

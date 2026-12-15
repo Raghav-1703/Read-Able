@@ -91,7 +91,7 @@ describe("Reading Progress — Phase 1 Backend & Database", () => {
         data: {
           title: "Doc A",
           fileName: "doc_a.pdf",
-          s3Key: `key_a_${suffix}`,
+          fileUrl: `key_a_${suffix}`,
           fileSize: 1024,
           mimeType: "application/pdf",
           userId: testUserA.id,
@@ -102,7 +102,7 @@ describe("Reading Progress — Phase 1 Backend & Database", () => {
         data: {
           title: "Doc A2",
           fileName: "doc_a2.pdf",
-          s3Key: `key_a2_${suffix}`,
+          fileUrl: `key_a2_${suffix}`,
           fileSize: 2048,
           mimeType: "application/pdf",
           userId: testUserA.id,
@@ -113,7 +113,7 @@ describe("Reading Progress — Phase 1 Backend & Database", () => {
         data: {
           title: "Doc B",
           fileName: "doc_b.pdf",
-          s3Key: `key_b_${suffix}`,
+          fileUrl: `key_b_${suffix}`,
           fileSize: 1024,
           mimeType: "application/pdf",
           userId: testUserB.id,
@@ -355,7 +355,7 @@ describe("Reading Progress — Phase 1 Backend & Database", () => {
         data: {
           title: "Ctrl Doc",
           fileName: "ctrl.pdf",
-          s3Key: `ctrl_${suffix}`,
+          fileUrl: `ctrl_${suffix}`,
           fileSize: 1024,
           mimeType: "application/pdf",
           userId: testUser.id,

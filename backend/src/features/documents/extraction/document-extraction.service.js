@@ -68,13 +68,13 @@ export async function extractDocument(document) {
   }
 
   try {
-    const exists = await storageService.fileExists(document.s3Key);
+    const exists = await storageService.fileExists(document.fileUrl);
     if (!exists) {
       throw new NotFoundError("Document file not found in storage");
     }
 
     // Retrieve PDF bytes through storage abstraction
-    const stream = await storageService.getStream(document.s3Key);
+    const stream = await storageService.getStream(document.fileUrl);
     const buffer = await streamToBuffer(stream);
 
     // Page-by-page extraction
