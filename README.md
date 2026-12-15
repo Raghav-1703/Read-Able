@@ -1,6 +1,6 @@
 # ReadAble
 
-ReadAble is an accessibility-focused web application for reading and studying PDF documents. Long technical documents, dense typography, and unfamiliar terminology create high visual and cognitive load; ReadAble addresses this by combining a customizable dual-mode PDF/text reader, browser text-to-speech, distraction-free focus mode, highlights and notes, reading progress tracking, and AI-assisted passage explanations in one interface.
+ReadAble is an AI-powered, accessibility-focused web application for reading and studying PDF documents. Long technical documents, dense typography, and unfamiliar terminology create high visual and cognitive load; ReadAble addresses this by combining AI-assisted passage explanations, a customizable dual-mode PDF/text reader, browser text-to-speech, distraction-free focus mode, highlights and notes, and reading progress tracking in one interface.
 
 ## Live Demo
 
