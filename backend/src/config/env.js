@@ -1,6 +1,8 @@
 import "dotenv/config";
 
 export const DEFAULT_MAX_UPLOAD_MB = 10;
+export const EMBEDDING_DIMENSION = 768;
+export const SUPPORTED_EMBEDDING_PROVIDERS = ["huggingface", "gemini"];
 
 export const resolveMaxUploadMb = (rawValue = process.env.MAX_UPLOAD_MB) => {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
@@ -56,6 +58,17 @@ try {
   process.exit(1);
 }
 
+const embeddingProvider = (process.env.EMBEDDING_PROVIDER || "huggingface")
+  .trim()
+  .toLowerCase();
+
+if (!SUPPORTED_EMBEDDING_PROVIDERS.includes(embeddingProvider)) {
+  console.error(
+    `FATAL: Invalid EMBEDDING_PROVIDER '${process.env.EMBEDDING_PROVIDER}'. Supported providers: ${SUPPORTED_EMBEDDING_PROVIDERS.join(", ")}.`
+  );
+  process.exit(1);
+}
+
 export const config = {
   port: Number(process.env.PORT) || 3001,
   jwtSecret: process.env.JWT_SECRET,
@@ -69,4 +82,10 @@ export const config = {
   maxFileSizeBytes: Math.floor(maxUploadMb * 1024 * 1024),
   groqApiKey: process.env.GROQ_API_KEY,
   groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
+  embeddingProvider,
+  embeddingDimension: EMBEDDING_DIMENSION,
+  geminiApiKey: (process.env.GEMINI_API_KEY || "").trim(),
+  geminiEmbeddingModel: (process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001").trim(),
+  hfApiToken: (process.env.HF_API_TOKEN || "").trim(),
+  hfEmbeddingModel: (process.env.HF_EMBEDDING_MODEL || "BAAI/bge-small-en-v1.5").trim(),
 };

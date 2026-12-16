@@ -148,5 +148,6 @@ vite.config.ts.timestamp-*
 frontend/src/routeTree.gen.ts
 AGENTS.md
 
-# Local PDF uploads directory
+# Local PDF uploads and reading stats data directories
 backend/uploads/
+backend/data/
