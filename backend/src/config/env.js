@@ -4,6 +4,23 @@ export const DEFAULT_MAX_UPLOAD_MB = 10;
 export const EMBEDDING_DIMENSION = 768;
 export const SUPPORTED_EMBEDDING_PROVIDERS = ["huggingface", "gemini"];
 
+export const resolveAppTimezone = (rawValue = process.env.APP_TIMEZONE) => {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+    return "";
+  }
+
+  const trimmed = String(rawValue).trim();
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+  } catch {
+    throw new Error(
+      `Invalid APP_TIMEZONE '${rawValue}'. Must be a valid IANA timezone name (for example 'Asia/Kolkata').`
+    );
+  }
+
+  return trimmed;
+};
+
 export const resolveMaxUploadMb = (rawValue = process.env.MAX_UPLOAD_MB) => {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
     return DEFAULT_MAX_UPLOAD_MB;
@@ -69,6 +86,14 @@ if (!SUPPORTED_EMBEDDING_PROVIDERS.includes(embeddingProvider)) {
   process.exit(1);
 }
 
+let appTimezone;
+try {
+  appTimezone = resolveAppTimezone(process.env.APP_TIMEZONE);
+} catch (err) {
+  console.error(`FATAL: ${err.message}`);
+  process.exit(1);
+}
+
 export const config = {
   port: Number(process.env.PORT) || 3001,
   jwtSecret: process.env.JWT_SECRET,
@@ -88,4 +113,5 @@ export const config = {
   geminiEmbeddingModel: (process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001").trim(),
   hfApiToken: (process.env.HF_API_TOKEN || "").trim(),
   hfEmbeddingModel: (process.env.HF_EMBEDDING_MODEL || "BAAI/bge-small-en-v1.5").trim(),
+  appTimezone,
 };

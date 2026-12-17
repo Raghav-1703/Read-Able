@@ -63,13 +63,13 @@ flowchart LR
     User["Browser (React + Vite + TanStack Router)"] -->|HTTPS + JWT Bearer| API["Express 5 API (Render)"]
     User -->|PDF.js + Web Speech API| User
     API -->|Prisma ORM| DB["PostgreSQL (Neon / Docker)"]
-    API -->|Local Dev| Disk["Local Disk (backend/uploads/ & data/reading_stats/)"]
+    API -->|Local Dev| Disk["Local Disk (backend/uploads/)"]
     API -->|Production| Blob["Private Vercel Blob (@vercel/blob)"]
     API -->|AI Query Service| Groq["Groq API"]
 ```
 
 1. **Client (`frontend/`):** Authenticates users via `/api/auth/*`, stores the JWT in `localStorage` (`readable_token`), and attaches `Authorization: Bearer <token>` to Axios requests and PDF.js `fetch` streaming requests. Extracted text views, highlights, notes, TTS playback, and reader preferences are managed in the browser and synced with the backend.
-2. **Server (`backend/`):** Verifies JWTs via `authenticate` middleware, accepts in-memory PDF uploads with Multer (bounded by `MAX_UPLOAD_MB`), saves PDFs through `storageService` (local disk in development, private Vercel Blob in production), stores the resulting `fileUrl` and structured records in PostgreSQL via Prisma, extracts page text asynchronously via `pdfjs-dist`, keeps reading streak/goal JSON in `backend/data/reading_stats/`, and forwards AI passage queries to Groq.
+2. **Server (`backend/`):** Verifies JWTs via `authenticate` middleware, accepts in-memory PDF uploads with Multer (bounded by `MAX_UPLOAD_MB`), saves PDFs through `storageService` (local disk in development, private Vercel Blob in production), stores the resulting `fileUrl`, extracted pages, vector chunks, and reading streak/goal statistics (`UserReadingGoal` & `DailyReadingActivity`) in PostgreSQL via Prisma, extracts page text asynchronously via `pdfjs-dist`, and forwards AI/RAG queries to Groq.
 
 ### Storage & Protected Streaming
 - **Hybrid Storage (`STORAGE_PROVIDER`):** Uses `LocalStorageProvider` (`backend/uploads/documents/`, auto-created and gitignored) when `STORAGE_PROVIDER=local` or when unset outside production, and `VercelBlobStorageProvider` (`@vercel/blob`, `access: "private"`) when `STORAGE_PROVIDER=blob` or `NODE_ENV=production`.
@@ -90,8 +90,9 @@ Read-Able/
 ├── backend/
 │   ├── prisma/
 │   │   ├── migrations/              # Existing Prisma database migrations
-│   │   └── schema.prisma            # PostgreSQL schema (User, Document, DocumentPage, DocumentChunk, ReadingProgress, Note, Highlight)
+│   │   └── schema.prisma            # PostgreSQL schema (User, Document, DocumentPage, DocumentChunk, UserReadingGoal, DailyReadingActivity, ReadingProgress, Note, Highlight)
 │   ├── scripts/
+│   │   ├── import-reading-stats.js  # One-time idempotent import from local JSON files to PostgreSQL
 │   │   └── reindex-rag.js           # CLI helper to clear old chunks & re-index documents for RAG
 │   ├── src/
 │   │   ├── config/                  # Environment validation and Prisma client setup
@@ -228,6 +229,7 @@ Do not commit `.env` files or real credentials. Create local `.env` files from t
 | `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | `gemini-embedding-001` | Optional Gemini embedding model override |
 | `HF_API_TOKEN` | Optional | Optional | Hugging Face Inference token if `EMBEDDING_PROVIDER="huggingface"` |
 | `HF_EMBEDDING_MODEL` | Optional | Optional | Optional Hugging Face model override (defaults to `BAAI/bge-small-en-v1.5`) |
+| `APP_TIMEZONE` | Leave empty (uses local date) | `Asia/Kolkata` (recommended) | Optional IANA timezone for reading streak & daily goal day boundaries (prevents UTC midnight drift on Render) |
 
 Optional backend overrides: `JWT_EXPIRES_IN` (default `7d`), `BCRYPT_SALT_ROUNDS` (default `12`), `PORT` (default `3001`), and `GROQ_MODEL` (default `openai/gpt-oss-120b`).
 
@@ -314,7 +316,6 @@ All protected routes require `Authorization: Bearer <token>`.
 
 ### Known Limitations
 - **Render Free Plan Sleep / Cold Starts:** Render free-tier web services spin down after periods of inactivity, so the first request after idle time experiences cold-start delay.
-- **Reading Statistics Stored on Disk:** Uploaded PDFs persist in private Vercel Blob in production, but reading streak and daily goal JSON files (`backend/data/reading_stats/`) are still stored on Render's ephemeral local filesystem and can reset across service restarts or redeployments.
 - **PDF Upload Size Limit:** Multer buffers uploaded PDFs in memory before persisting them, so uploads are capped server-side via `MAX_UPLOAD_MB` (default `10` MB) to stay within Render memory limits.
 
 ---
@@ -322,7 +323,6 @@ All protected routes require `Authorization: Bearer <token>`.
 ## Future Improvements
 
 - Direct-to-Blob client uploads for large PDFs without buffering files in Render memory.
-- Migrating reading streak and daily goal statistics from local JSON files to PostgreSQL.
 - Folder or tag-based document organization in the library.
 - OCR support for scanned or image-only PDFs that contain no embedded text layer.
 - Automated end-to-end browser tests covering upload, reader rendering, and AI workflows.

@@ -1,37 +1,18 @@
 /**
  * reading.stats.service.js
  *
- * Persistence and calculation engine for user reading streaks, daily goals,
- * and weekday reading activity without modifying database schema.
+ * PostgreSQL/Prisma persistence and calculation engine for user reading streaks,
+ * daily goals, and weekday reading activity (replaces ephemeral disk JSON files).
  */
 
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
+import prisma from "../../config/database.js";
+import { config } from "../../config/env.js";
 import { ValidationError } from "../../shared/utils/errors.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+export const DEFAULT_DAILY_GOAL_MINUTES = 50;
+const YMD_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
-// Store stats in backend/data/reading_stats/
-const DATA_DIR = path.resolve(__dirname, "../../../data/reading_stats");
-
-const ensureDataDir = () => {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-};
-
-const getStatsFilePath = (userId) => {
-  ensureDataDir();
-  return path.join(DATA_DIR, `user_${userId}.json`);
-};
-
-/**
- * Format a Date to YYYY-MM-DD string in local time.
- */
-export const formatDateString = (date = new Date()) => {
-  const d = new Date(date);
+const formatLocalCalendarParts = (d) => {
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
@@ -39,22 +20,72 @@ export const formatDateString = (date = new Date()) => {
 };
 
 /**
- * Safely parse date string YYYY-MM-DD into a local Date object.
+ * Formats a Date (or date string) to YYYY-MM-DD.
+ * - If input is already a calendar "YYYY-MM-DD" string, preserves it directly.
+ * - If timeZone (from APP_TIMEZONE) is provided, formats in that IANA timezone.
+ * - Otherwise preserves server local date behavior.
+ *
+ * @param {Date | string} [date]
+ * @param {string} [timeZone]
+ * @returns {string}
+ */
+export const formatDateString = (
+  date = new Date(),
+  timeZone = config.appTimezone
+) => {
+  if (typeof date === "string" && YMD_REGEX.test(date.trim())) {
+    return date.trim();
+  }
+
+  const d = date instanceof Date ? new Date(date.getTime()) : new Date(date);
+  if (Number.isNaN(d.getTime())) {
+    throw new ValidationError("Invalid date format.");
+  }
+
+  const tz = typeof timeZone === "string" ? timeZone.trim() : "";
+  if (tz) {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(d);
+
+    const year = parts.find((p) => p.type === "year")?.value;
+    const month = parts.find((p) => p.type === "month")?.value;
+    const day = parts.find((p) => p.type === "day")?.value;
+
+    if (year && month && day) {
+      return `${year}-${month}-${day}`;
+    }
+  }
+
+  return formatLocalCalendarParts(d);
+};
+
+/**
+ * Safely parses date string YYYY-MM-DD into a local calendar Date object.
+ *
+ * @param {string} dateStr
+ * @returns {Date}
  */
 export const parseDateString = (dateStr) => {
-  const [year, month, day] = dateStr.split("-").map(Number);
+  const [year, month, day] = String(dateStr).split("-").map(Number);
   return new Date(year, month - 1, day);
 };
 
 /**
- * Calculate consecutive reading streak.
+ * Calculates consecutive reading streak.
  * A day counts as a reading day if minutes >= 1.
  *
- * @param {Record<string, number>} dailyRecords - Map of date string to minutes
- * @param {string} todayStr - YYYY-MM-DD string for today
- * @returns {number} Current streak in days
+ * @param {Record<string, number>} dailyRecords
+ * @param {string} [todayStr]
+ * @returns {number}
  */
-export const calculateReadingStreak = (dailyRecords = {}, todayStr = formatDateString()) => {
+export const calculateReadingStreak = (
+  dailyRecords = {},
+  todayStr = formatDateString()
+) => {
   if (!dailyRecords || typeof dailyRecords !== "object") {
     return 0;
   }
@@ -62,22 +93,18 @@ export const calculateReadingStreak = (dailyRecords = {}, todayStr = formatDateS
   const todayMinutes = Number(dailyRecords[todayStr]) || 0;
   const todayDate = parseDateString(todayStr);
 
-  // Determine starting point for streak check
   let checkDate;
   if (todayMinutes >= 1) {
-    // User read today, streak starts with today
     checkDate = new Date(todayDate);
   } else {
-    // User hasn't read today yet; check if they read yesterday
     const yesterday = new Date(todayDate);
     yesterday.setDate(yesterday.getDate() - 1);
-    const yesterdayStr = formatDateString(yesterday);
+    const yesterdayStr = formatLocalCalendarParts(yesterday);
     const yesterdayMinutes = Number(dailyRecords[yesterdayStr]) || 0;
 
     if (yesterdayMinutes >= 1) {
       checkDate = yesterday;
     } else {
-      // Neither today nor yesterday had valid reading; streak is broken
       return 0;
     }
   }
@@ -85,9 +112,8 @@ export const calculateReadingStreak = (dailyRecords = {}, todayStr = formatDateS
   let streak = 0;
   const cursor = new Date(checkDate);
 
-  // Traverse backwards consecutively as long as daily reading >= 1 minute
   while (true) {
-    const curStr = formatDateString(cursor);
+    const curStr = formatLocalCalendarParts(cursor);
     const minutes = Number(dailyRecords[curStr]) || 0;
     if (minutes >= 1) {
       streak += 1;
@@ -101,28 +127,34 @@ export const calculateReadingStreak = (dailyRecords = {}, todayStr = formatDateS
 };
 
 /**
- * Generate 7 weekday objects for the current calendar week (Monday to Sunday).
+ * Generates 7 weekday objects for the current calendar week (Monday to Sunday),
+ * anchored to APP_TIMEZONE when configured so UTC servers never drift past IST midnight.
  *
- * @param {Date} referenceDate - Reference date (defaults to today)
- * @param {Record<string, number>} dailyRecords - Map of date string to minutes
+ * @param {Date} [referenceDate]
+ * @param {Record<string, number>} [dailyRecords]
+ * @param {string} [timeZone]
  */
-export const calculateWeekDays = (referenceDate = new Date(), dailyRecords = {}) => {
-  const ref = new Date(referenceDate);
-  const dayOfWeek = ref.getDay(); // 0 is Sunday, 1 is Monday, ... 6 is Saturday
-  const mondayOffset = (dayOfWeek + 6) % 7; // Distance back to Monday (0 for Mon, 6 for Sun)
+export const calculateWeekDays = (
+  referenceDate = new Date(),
+  dailyRecords = {},
+  timeZone = config.appTimezone
+) => {
+  const todayStr = formatDateString(referenceDate, timeZone);
+  const todayCal = parseDateString(todayStr);
+  const dayOfWeek = todayCal.getDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
+  const mondayOffset = (dayOfWeek + 6) % 7;
 
-  const monday = new Date(ref);
-  monday.setDate(ref.getDate() - mondayOffset);
+  const monday = new Date(todayCal);
+  monday.setDate(todayCal.getDate() - mondayOffset);
   monday.setHours(0, 0, 0, 0);
 
   const dayLabels = ["M", "T", "W", "T", "F", "S", "S"];
-  const todayStr = formatDateString(ref);
-
   const week = [];
-  for (let i = 0; i < 7; i++) {
+
+  for (let i = 0; i < 7; i += 1) {
     const current = new Date(monday);
     current.setDate(monday.getDate() + i);
-    const dateStr = formatDateString(current);
+    const dateStr = formatLocalCalendarParts(current);
     const minutes = Number(dailyRecords[dateStr]) || 0;
 
     week.push({
@@ -138,65 +170,24 @@ export const calculateWeekDays = (referenceDate = new Date(), dailyRecords = {})
 };
 
 /**
- * Load raw stats data from disk for a user.
+ * Builds the public ReadingStats API payload from DB goal and activity rows.
  */
-const loadRawUserStats = (userId) => {
-  const filePath = getStatsFilePath(userId);
-  if (!fs.existsSync(filePath)) {
-    return {
-      userId,
-      dailyGoalMinutes: 50,
-      dailyRecords: {},
-      sessions: [],
-    };
-  }
-
-  try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    return {
-      userId,
-      dailyGoalMinutes: Number(parsed.dailyGoalMinutes) || 50,
-      dailyRecords: parsed.dailyRecords && typeof parsed.dailyRecords === "object" ? parsed.dailyRecords : {},
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-    };
-  } catch {
-    return {
-      userId,
-      dailyGoalMinutes: 50,
-      dailyRecords: {},
-      sessions: [],
-    };
-  }
-};
-
-/**
- * Save raw stats data atomically for a user.
- */
-const saveRawUserStats = (userId, data) => {
-  const filePath = getStatsFilePath(userId);
-  const tempPath = `${filePath}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf8");
-  try {
-    fs.renameSync(tempPath, filePath);
-  } catch (err) {
-    fs.copyFileSync(tempPath, filePath);
-    try { fs.unlinkSync(tempPath); } catch (_) {}
-  }
-};
-
-/**
- * Get aggregated reading stats for the authenticated user.
- */
-export const getUserReadingStats = async (userId) => {
-  const raw = loadRawUserStats(userId);
-  const todayStr = formatDateString();
-
-  const todayMinutes = Number(raw.dailyRecords[todayStr]) || 0;
-  const goalMinutes = raw.dailyGoalMinutes || 50;
-  const goalPercentage = Math.min(100, Math.round((todayMinutes / goalMinutes) * 100) || 0);
-  const streak = calculateReadingStreak(raw.dailyRecords, todayStr);
-  const weekDays = calculateWeekDays(new Date(), raw.dailyRecords);
+function buildReadingStatsResponse({
+  userId,
+  dailyGoalMinutes,
+  dailyRecords,
+  now = new Date(),
+  timeZone = config.appTimezone,
+}) {
+  const todayStr = formatDateString(now, timeZone);
+  const todayMinutes = Number(dailyRecords[todayStr]) || 0;
+  const goalMinutes = Number(dailyGoalMinutes) || DEFAULT_DAILY_GOAL_MINUTES;
+  const goalPercentage = Math.min(
+    100,
+    Math.round((todayMinutes / goalMinutes) * 100) || 0
+  );
+  const streak = calculateReadingStreak(dailyRecords, todayStr);
+  const weekDays = calculateWeekDays(now, dailyRecords, timeZone);
 
   return {
     userId,
@@ -204,54 +195,112 @@ export const getUserReadingStats = async (userId) => {
     goalMinutes,
     goalPercentage,
     streak,
-    dailyRecords: raw.dailyRecords,
+    dailyRecords,
     weekDays,
   };
+}
+
+/**
+ * Get aggregated reading stats for the authenticated user from PostgreSQL.
+ *
+ * @param {number} userId
+ * @param {{ db?: typeof prisma, now?: Date, timeZone?: string }} [options]
+ */
+export const getUserReadingStats = async (userId, options = {}) => {
+  const db = options.db || prisma;
+  const now = options.now || new Date();
+  const timeZone = options.timeZone ?? config.appTimezone;
+
+  const [goalRow, activityRows] = await Promise.all([
+    db.userReadingGoal.findUnique({
+      where: { userId },
+      select: { dailyGoalMinutes: true },
+    }),
+    db.dailyReadingActivity.findMany({
+      where: { userId },
+      orderBy: { date: "asc" },
+      select: { date: true, minutes: true },
+    }),
+  ]);
+
+  const dailyRecords = {};
+  for (const row of activityRows) {
+    dailyRecords[row.date] = row.minutes;
+  }
+
+  return buildReadingStatsResponse({
+    userId,
+    dailyGoalMinutes: goalRow?.dailyGoalMinutes ?? DEFAULT_DAILY_GOAL_MINUTES,
+    dailyRecords,
+    now,
+    timeZone,
+  });
 };
 
 /**
- * Log a valid reading session for the authenticated user.
+ * Atomically logs reading activity minutes for a user on a target calendar date.
+ * Uses PostgreSQL ON CONFLICT DO UPDATE (increment) so concurrent log-activity calls never race.
+ *
+ * @param {number} userId
+ * @param {{ documentId?: number | string, minutes?: number, date?: Date | string }} payload
+ * @param {{ db?: typeof prisma, now?: Date, timeZone?: string }} [options]
  */
-export const logUserReadingActivity = async (userId, { documentId, minutes = 1, date }) => {
+export const logUserReadingActivity = async (
+  userId,
+  { minutes = 1, date } = {},
+  options = {}
+) => {
+  const db = options.db || prisma;
+  const now = options.now || new Date();
+  const timeZone = options.timeZone ?? config.appTimezone;
+
   const mins = Math.max(1, Math.round(Number(minutes) || 1));
-  const targetDateStr = date ? formatDateString(date) : formatDateString();
+  const targetDateStr = date
+    ? formatDateString(date, timeZone)
+    : formatDateString(now, timeZone);
 
-  const raw = loadRawUserStats(userId);
-
-  // Accumulate minutes for target calendar day
-  const existingDayMinutes = Number(raw.dailyRecords[targetDateStr]) || 0;
-  raw.dailyRecords[targetDateStr] = existingDayMinutes + mins;
-
-  // Append session history record
-  raw.sessions.push({
-    documentId: documentId ? String(documentId) : null,
-    date: targetDateStr,
-    minutes: mins,
-    timestamp: new Date().toISOString(),
+  await db.dailyReadingActivity.upsert({
+    where: {
+      userId_date: { userId, date: targetDateStr },
+    },
+    create: {
+      userId,
+      date: targetDateStr,
+      minutes: mins,
+    },
+    update: {
+      minutes: { increment: mins },
+    },
   });
 
-  // Limit session log to last 1000 entries
-  if (raw.sessions.length > 1000) {
-    raw.sessions = raw.sessions.slice(-1000);
-  }
-
-  saveRawUserStats(userId, raw);
-
-  return getUserReadingStats(userId);
+  return getUserReadingStats(userId, { db, now, timeZone });
 };
 
 /**
- * Update daily reading goal for the authenticated user.
+ * Updates daily reading goal for the authenticated user via atomic upsert.
+ *
+ * @param {number} userId
+ * @param {number} goalMinutes
+ * @param {{ db?: typeof prisma, now?: Date, timeZone?: string }} [options]
  */
-export const updateUserDailyGoal = async (userId, goalMinutes) => {
+export const updateUserDailyGoal = async (
+  userId,
+  goalMinutes,
+  options = {}
+) => {
+  const db = options.db || prisma;
   const goal = Number(goalMinutes);
   if (isNaN(goal) || goal < 5 || !Number.isInteger(goal)) {
-    throw new ValidationError("Daily reading goal must be an integer >= 5 minutes.");
+    throw new ValidationError(
+      "Daily reading goal must be an integer >= 5 minutes."
+    );
   }
 
-  const raw = loadRawUserStats(userId);
-  raw.dailyGoalMinutes = goal;
-  saveRawUserStats(userId, raw);
+  await db.userReadingGoal.upsert({
+    where: { userId },
+    create: { userId, dailyGoalMinutes: goal },
+    update: { dailyGoalMinutes: goal },
+  });
 
-  return getUserReadingStats(userId);
+  return getUserReadingStats(userId, options);
 };

@@ -22,6 +22,8 @@ model User {
   notes           Note[]
   highlights      Highlight[]
   documentChunks  DocumentChunk[]
+  readingGoal     UserReadingGoal?
+  dailyActivities DailyReadingActivity[]
 }
 
 enum DocumentStatus {
@@ -156,4 +158,30 @@ model DocumentChunk {
 
   @@unique([documentId, chunkIndex])
   @@index([userId, documentId])
+}
+
+model UserReadingGoal {
+  id               Int      @id @default(autoincrement())
+  dailyGoalMinutes Int      @default(50)
+
+  userId           Int      @unique
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+model DailyReadingActivity {
+  id        Int      @id @default(autoincrement())
+  date      String
+  minutes   Int      @default(0)
+
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date])
+  @@index([userId, date])
 }
