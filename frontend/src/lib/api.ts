@@ -86,6 +86,8 @@ export interface DocumentItem {
   contentHash?: string | null;
   lastUploadedAt?: string;
   duplicate?: boolean;
+  ragStatus?: "PENDING" | "READY" | "FAILED";
+  ragState?: RagState;
   createdAt: string;
   updatedAt: string;
 }
@@ -373,6 +375,53 @@ export const aiApi = {
     api.post<{ success: boolean; data: AiQueryResponse }>(
       `/documents/${documentId}/ai/query`,
       payload
+    ),
+};
+
+export type RagStatusValue = "PENDING" | "READY" | "FAILED";
+export type RagState = "READY" | "INDEXING" | "NEEDS_INDEX" | "FAILED";
+
+export interface RagStatusResponse {
+  documentId: number;
+  documentStatus: string;
+  ragStatus: RagStatusValue;
+  ragState: RagState;
+  ragError: string | null;
+  ragIndexedAt: string | null;
+  chunkCount: number;
+}
+
+export interface RagSource {
+  pageNumber: number;
+  chunkIndex: number;
+  snippet: string;
+  similarity: number;
+}
+
+export interface RagChatResponse {
+  documentId: number;
+  answer: string;
+  sources: RagSource[];
+  model: string;
+}
+
+export const ragApi = {
+  getStatus: (documentId: string | number) =>
+    api.get<{ success: boolean; data: RagStatusResponse }>(
+      `/documents/${documentId}/rag/status`
+    ),
+
+  reindex: (documentId: string | number) =>
+    api.post<{
+      success: boolean;
+      data: { documentId: number; ragStatus: RagStatusValue; ragState: RagState };
+      message?: string;
+    }>(`/documents/${documentId}/rag/reindex`),
+
+  chat: (documentId: string | number, question: string) =>
+    api.post<{ success: boolean; data: RagChatResponse }>(
+      `/documents/${documentId}/chat`,
+      { question }
     ),
 };
 

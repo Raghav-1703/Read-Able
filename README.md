@@ -63,17 +63,23 @@ flowchart LR
     User["Browser (React + Vite + TanStack Router)"] -->|HTTPS + JWT Bearer| API["Express 5 API (Render)"]
     User -->|PDF.js + Web Speech API| User
     API -->|Prisma ORM| DB["PostgreSQL (Neon / Docker)"]
-    API -->|Local Dev| Disk["Local Disk (backend/uploads/ & data/reading_stats/)"]
+    API -->|Local Dev| Disk["Local Disk (backend/uploads/)"]
     API -->|Production| Blob["Private Vercel Blob (@vercel/blob)"]
     API -->|AI Query Service| Groq["Groq API"]
 ```
 
 1. **Client (`frontend/`):** Authenticates users via `/api/auth/*`, stores the JWT in `localStorage` (`readable_token`), and attaches `Authorization: Bearer <token>` to Axios requests and PDF.js `fetch` streaming requests. Extracted text views, highlights, notes, TTS playback, and reader preferences are managed in the browser and synced with the backend.
-2. **Server (`backend/`):** Verifies JWTs via `authenticate` middleware, accepts in-memory PDF uploads with Multer (bounded by `MAX_UPLOAD_MB`), saves PDFs through `storageService` (local disk in development, private Vercel Blob in production), stores the resulting `fileUrl` and structured records in PostgreSQL via Prisma, extracts page text asynchronously via `pdfjs-dist`, keeps reading streak/goal JSON in `backend/data/reading_stats/`, and forwards AI passage queries to Groq.
+2. **Server (`backend/`):** Verifies JWTs via `authenticate` middleware, accepts in-memory PDF uploads with Multer (bounded by `MAX_UPLOAD_MB`), saves PDFs through `storageService` (local disk in development, private Vercel Blob in production), stores the resulting `fileUrl`, extracted pages, vector chunks, and reading streak/goal statistics (`UserReadingGoal` & `DailyReadingActivity`) in PostgreSQL via Prisma, extracts page text asynchronously via `pdfjs-dist`, and forwards AI/RAG queries to Groq.
 
 ### Storage & Protected Streaming
 - **Hybrid Storage (`STORAGE_PROVIDER`):** Uses `LocalStorageProvider` (`backend/uploads/documents/`, auto-created and gitignored) when `STORAGE_PROVIDER=local` or when unset outside production, and `VercelBlobStorageProvider` (`@vercel/blob`, `access: "private"`) when `STORAGE_PROVIDER=blob` or `NODE_ENV=production`.
 - **Protected `/api/documents/:id/stream` Flow:** Every stream request passes through JWT `authenticate` middleware, verifies that the document belongs to `req.user.id` (`documentService.getDocumentById`), checks file existence in the active storage provider, and pipes the PDF bytes back with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff` so private Blob URLs are never exposed directly to the browser.
+
+### RAG Architecture (Chat with PDF)
+- **Indexing Flow:** After PDF upload and page-by-page extraction (`DocumentPage`), background indexing splits each page into ~300–350 token (~1,350 character) chunks with ~50 tokens (~200 characters) overlap without crossing page boundaries. Chunks are embedded in small batches with rate-limit backoff and stored in PostgreSQL `DocumentChunk` (`vector(768)` with an HNSW cosine index). `Document.ragStatus` (`PENDING` / `READY` / `FAILED`) plus computed `ragState` (`INDEXING` vs `NEEDS_INDEX` for legacy unindexed docs) keep the UI responsive, and upload/extraction still succeed if embedding fails.
+- **Retrieval & Grounded Chat Flow:** `POST /api/documents/:id/chat` verifies JWT + document ownership, enforces a `1000`-character question limit and per-user rate limit (`15` req/min), embeds the question with the same model, retrieves the top 5 chunks filtered by **both `documentId` and `userId`**, and prompts Groq strictly from those passages (`"I could not find this in the document."` fallback). Answers return clickable `Page X` citations that jump straight to that page in the reader.
+- **Embedding Providers & `768` Dimension:** Set `EMBEDDING_PROVIDER` to `"gemini"` (recommended, default `gemini-embedding-001` with `outputDimensionality = 768`, `RETRIEVAL_DOCUMENT` for chunks, `RETRIEVAL_QUERY` for questions, and L2 normalization in code) or `"huggingface"` (optional fallback). Free-tier rate limits are respected via small batches (~10 chunks/request), short inter-batch delays, and exponential backoff on `429`/5xx.
+- **Re-indexing Rule:** Vectors from different embedding models or dimensions cannot be compared. Whenever you change the embedding provider or model, existing documents must be re-indexed (`POST /api/documents/:id/rag/reindex` in the Chat tab, or `node scripts/reindex-rag.js` inside `backend/`) — both delete a document's old chunks before creating new ones.
 
 ---
 
@@ -84,13 +90,17 @@ Read-Able/
 ├── backend/
 │   ├── prisma/
 │   │   ├── migrations/              # Existing Prisma database migrations
-│   │   └── schema.prisma            # PostgreSQL schema (User, Document, DocumentPage, ReadingProgress, Note, Highlight)
+│   │   └── schema.prisma            # PostgreSQL schema (User, Document, DocumentPage, DocumentChunk, UserReadingGoal, DailyReadingActivity, ReadingProgress, Note, Highlight)
+│   ├── scripts/
+│   │   ├── import-reading-stats.js  # One-time idempotent import from local JSON files to PostgreSQL
+│   │   └── reindex-rag.js           # CLI helper to clear old chunks & re-index documents for RAG
 │   ├── src/
 │   │   ├── config/                  # Environment validation and Prisma client setup
 │   │   ├── features/
 │   │   │   ├── ai/                  # Groq AI explanation, summary, and definition endpoints
 │   │   │   ├── auth/                # Registration, login, and current-user endpoints
 │   │   │   ├── documents/           # Upload, CRUD, PDF streaming, and text extraction pipeline
+│   │   │   ├── rag/                 # Chunker, pluggable embeddings (Gemini/HF), vector search & chat
 │   │   │   ├── reading/             # Progress, bookmarks, notes, highlights, and reading streak stats
 │   │   │   └── users/               # Profile, password change, and account deletion
 │   │   ├── routes/                  # Root /api router mounting feature routes
@@ -213,7 +223,13 @@ Do not commit `.env` files or real credentials. Create local `.env` files from t
 | `DATABASE_URL` | `postgresql://readable:YOUR_PASSWORD@localhost:5433/readable_db` | Neon pooled connection string (`-pooler`) | Primary PostgreSQL connection URL used by Prisma Client |
 | `DIRECT_URL` | `postgresql://readable:YOUR_PASSWORD@localhost:5433/readable_db` | Neon direct connection string | Direct PostgreSQL URL used by `prisma migrate deploy` |
 | `CORS_ORIGIN` | Optional | `https://your-frontend.vercel.app` | Comma-separated allowed frontend origins |
-| `GROQ_API_KEY` | `your_groq_api_key` (for AI features) | `your_groq_api_key` | Groq API key for AI explanation, summary, and definition endpoints |
+| `GROQ_API_KEY` | `your_groq_api_key` (for AI features) | `your_groq_api_key` | Groq API key for AI explain & RAG chat answer generation |
+| `EMBEDDING_PROVIDER` | `gemini` (or `huggingface`) | `gemini` (or `huggingface`) | Pluggable embedding provider (`gemini` recommended, 768 dims) |
+| `GEMINI_API_KEY` | `your_gemini_api_key` | `your_gemini_api_key` | Google Gemini API key for `gemini-embedding-001` (`768`-dim vectors) |
+| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | `gemini-embedding-001` | Optional Gemini embedding model override |
+| `HF_API_TOKEN` | Optional | Optional | Hugging Face Inference token if `EMBEDDING_PROVIDER="huggingface"` |
+| `HF_EMBEDDING_MODEL` | Optional | Optional | Optional Hugging Face model override (defaults to `BAAI/bge-small-en-v1.5`) |
+| `APP_TIMEZONE` | Leave empty (uses local date) | `Asia/Kolkata` (recommended) | Optional IANA timezone for reading streak & daily goal day boundaries (prevents UTC midnight drift on Render) |
 
 Optional backend overrides: `JWT_EXPIRES_IN` (default `7d`), `BCRYPT_SALT_ROUNDS` (default `12`), `PORT` (default `3001`), and `GROQ_MODEL` (default `openai/gpt-oss-120b`).
 
@@ -249,6 +265,9 @@ All protected routes require `Authorization: Bearer <token>`.
 | `DELETE` | `/api/documents/:id` | Delete document record and stored PDF file | JWT |
 | `GET` | `/api/documents/:id/stream` | Stream the raw PDF file | JWT |
 | `GET` | `/api/documents/:id/content` | Get extracted page text and status | JWT |
+| `POST` | `/api/documents/:id/chat` | RAG chat Q&A over indexed document chunks | JWT |
+| `GET` | `/api/documents/:id/rag/status` | Get RAG indexing state (`READY` / `INDEXING` / `NEEDS_INDEX` / `FAILED`) | JWT |
+| `POST` | `/api/documents/:id/rag/reindex` | Delete old chunks and trigger background re-indexing | JWT |
 | `POST` | `/api/documents/:id/ai/query` | Run AI `EXPLAIN`, `SUMMARIZE`, or `DEFINE` on a passage | JWT |
 
 ### Reading Progress, Annotations & Stats
@@ -297,7 +316,6 @@ All protected routes require `Authorization: Bearer <token>`.
 
 ### Known Limitations
 - **Render Free Plan Sleep / Cold Starts:** Render free-tier web services spin down after periods of inactivity, so the first request after idle time experiences cold-start delay.
-- **Reading Statistics Stored on Disk:** Uploaded PDFs persist in private Vercel Blob in production, but reading streak and daily goal JSON files (`backend/data/reading_stats/`) are still stored on Render's ephemeral local filesystem and can reset across service restarts or redeployments.
 - **PDF Upload Size Limit:** Multer buffers uploaded PDFs in memory before persisting them, so uploads are capped server-side via `MAX_UPLOAD_MB` (default `10` MB) to stay within Render memory limits.
 
 ---
@@ -305,7 +323,6 @@ All protected routes require `Authorization: Bearer <token>`.
 ## Future Improvements
 
 - Direct-to-Blob client uploads for large PDFs without buffering files in Render memory.
-- Migrating reading streak and daily goal statistics from local JSON files to PostgreSQL.
 - Folder or tag-based document organization in the library.
 - OCR support for scanned or image-only PDFs that contain no embedded text layer.
 - Automated end-to-end browser tests covering upload, reader rendering, and AI workflows.

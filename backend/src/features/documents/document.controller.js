@@ -4,12 +4,13 @@ import * as extractionService from "./extraction/document-extraction.service.js"
 import { sendSuccess } from "../../shared/utils/response.js";
 import storageService from "../../shared/storage/storage.service.js";
 import { NotFoundError } from "../../shared/utils/errors.js";
+import { withDocumentRagState } from "../rag/rag.service.js";
 import path from "node:path";
 
 export const getDocuments = async (req, res, next) => {
   try {
     const documents = await documentService.getDocumentsByUser(req.user.id);
-    sendSuccess(res, documents);
+    sendSuccess(res, documents.map(withDocumentRagState));
   } catch (err) {
     next(err);
   }
@@ -19,7 +20,7 @@ export const getDocument = async (req, res, next) => {
   try {
     const id = parseInt(req.params.id, 10);
     const document = await documentService.getDocumentById(id, req.user.id);
-    sendSuccess(res, document);
+    sendSuccess(res, withDocumentRagState(document));
   } catch (err) {
     next(err);
   }
@@ -37,16 +38,28 @@ export const createDocument = async (req, res, next) => {
 
       // If duplicate, do NOT run extraction service again
       if (document.duplicate) {
-        return sendSuccess(res, document, "This document is already in your library", 200);
+        return sendSuccess(
+          res,
+          withDocumentRagState(document),
+          "This document is already in your library",
+          200
+        );
       }
 
-      // Asynchronously trigger text extraction in the background
-      extractionService.extractDocument(document).catch((err) => {
-        // Status and error are captured inside extractionStore
-        console.error(`Background text extraction failed for document ${document.id}:`, err.message);
+      // Asynchronously trigger text extraction and RAG indexing in the background
+      extractionService.extractAndIndexDocument(document).catch((err) => {
+        console.error(
+          `Background extraction/indexing failed for document ${document.id}:`,
+          err.message
+        );
       });
 
-      return sendSuccess(res, document, "Document uploaded successfully", 201);
+      return sendSuccess(
+        res,
+        withDocumentRagState({ ...document, ragState: "INDEXING" }),
+        "Document uploaded successfully",
+        201
+      );
     }
 
     // Preserve existing JSON metadata behavior

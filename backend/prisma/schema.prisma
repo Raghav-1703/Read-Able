@@ -21,12 +21,21 @@ model User {
   readingProgress ReadingProgress[]
   notes           Note[]
   highlights      Highlight[]
+  documentChunks  DocumentChunk[]
+  readingGoal     UserReadingGoal?
+  dailyActivities DailyReadingActivity[]
 }
 
 enum DocumentStatus {
   UPLOADED
   PROCESSING
   PROCESSED
+  FAILED
+}
+
+enum RagStatus {
+  PENDING
+  READY
   FAILED
 }
 
@@ -50,6 +59,12 @@ model Document {
 
   contentHash    String?
   lastUploadedAt DateTime       @default(now())
+
+  ragStatus      RagStatus      @default(PENDING)
+  ragError       String?
+  ragIndexedAt   DateTime?
+
+  chunks         DocumentChunk[]
 
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
@@ -124,4 +139,49 @@ model Highlight {
   document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   @@index([userId, documentId])
+}
+
+model DocumentChunk {
+  id         Int                        @id @default(autoincrement())
+  pageNumber Int
+  chunkIndex Int
+  content    String
+  embedding  Unsupported("vector(768)")
+
+  documentId Int
+  document   Document                   @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  userId     Int
+  user       User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt  DateTime                   @default(now())
+
+  @@unique([documentId, chunkIndex])
+  @@index([userId, documentId])
+}
+
+model UserReadingGoal {
+  id               Int      @id @default(autoincrement())
+  dailyGoalMinutes Int      @default(50)
+
+  userId           Int      @unique
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+model DailyReadingActivity {
+  id        Int      @id @default(autoincrement())
+  date      String
+  minutes   Int      @default(0)
+
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date])
+  @@index([userId, date])
 }

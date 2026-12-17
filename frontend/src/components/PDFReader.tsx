@@ -36,6 +36,7 @@ import {
   subscribeToUserSettings,
 } from "@/lib/appSettings";
 import { documentApi, aiApi, type HighlightRecord, type AiAction, type AiLevel } from "@/lib/api";
+import { RagChatPanel } from "@/components/RagChatPanel";
 
 // Setup pdf.js worker
 pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
@@ -166,8 +167,8 @@ export default function PDFReader({ source }: PDFReaderProps) {
   const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
   const highlightMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // AI Assistant & Notes sidebar width state & resize handlers
-  const [sidebarTab, setSidebarTab] = useState<"notes" | "ai">("notes");
+  // AI Assistant, Chat & Notes sidebar width state & resize handlers
+  const [sidebarTab, setSidebarTab] = useState<"notes" | "ai" | "chat">("notes");
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = typeof window !== "undefined" ? localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY) : null;
@@ -1724,6 +1725,36 @@ export default function PDFReader({ source }: PDFReaderProps) {
             ✨ AI
           </button>
 
+          {/* Chat with PDF Toggle Button */}
+          <button
+            type="button"
+            onClick={() => {
+              if (notesPanelOpen && sidebarTab === "chat") {
+                setNotesPanelOpen(false);
+              } else {
+                setNotesPanelOpen(true);
+                setSidebarTab("chat");
+              }
+            }}
+            title="Toggle PDF Chat"
+            aria-label="Toggle PDF Chat"
+            style={{
+              background: notesPanelOpen && sidebarTab === "chat" ? themeColors.accentTint : themeColors.btnBg,
+              border: `1px solid ${notesPanelOpen && sidebarTab === "chat" ? themeColors.accent : themeColors.border}`,
+              color: notesPanelOpen && sidebarTab === "chat" ? themeColors.accent : themeColors.text,
+              borderRadius: 8,
+              padding: "6px 10px",
+              fontSize: "0.8125rem",
+              fontWeight: 500,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+            }}
+          >
+            💬 Chat
+          </button>
+
           {/* Highlight Dropdown Button (Requirement 1 & 2) */}
           {activeViewMode === "pdf" ? (
             <button
@@ -2735,6 +2766,27 @@ export default function PDFReader({ source }: PDFReaderProps) {
                     />
                   )}
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab("chat")}
+                  aria-label="PDF Chat tab"
+                  style={{
+                    background: sidebarTab === "chat" ? themeColors.accentTint : "none",
+                    color: sidebarTab === "chat" ? themeColors.accent : themeColors.textMuted,
+                    border: "none",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: "0.8125rem",
+                    fontWeight: sidebarTab === "chat" ? 700 : 500,
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 5,
+                  }}
+                >
+                  <span>💬 Chat</span>
+                </button>
               </div>
 
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -3221,6 +3273,16 @@ export default function PDFReader({ source }: PDFReaderProps) {
                   </div>
                 )}
               </div>
+            )}
+
+            {/* TAB 3: RAG Document Chat View */}
+            {sidebarTab === "chat" && (
+              <RagChatPanel
+                documentId={source.documentId}
+                themeColors={themeColors}
+                onJumpToPage={goToPage}
+                isActiveTab={notesPanelOpen && sidebarTab === "chat"}
+              />
             )}
             </aside>
           </>

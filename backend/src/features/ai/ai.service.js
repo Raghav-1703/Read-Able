@@ -61,12 +61,35 @@ export const buildUserPrompt = (action, level, text) => {
   ].join("\n");
 };
 
+const DEFAULT_GROQ_TIMEOUT_MS = 25_000;
+const DEFAULT_GROQ_MAX_RETRIES = 1;
+const DEFAULT_GROQ_RETRY_DELAY_MS = 800;
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isRetryableGroqError = (err) => {
+  const status = err?.status || err?.statusCode;
+  if (status === 429 || (status >= 500 && status < 600)) {
+    return true;
+  }
+  const msg = String(err?.message || "");
+  return (
+    err?.name === "AbortError" ||
+    err?.name === "APIConnectionTimeoutError" ||
+    err?.name === "APIConnectionError" ||
+    err?.code === "ETIMEDOUT" ||
+    err?.code === "ECONNRESET" ||
+    /timed? ?out|timeout|rate limit|connection/i.test(msg)
+  );
+};
+
 /**
  * Instantiates the Groq client.
  *
+ * @param {number} [timeoutMs]
  * @returns {Groq}
  */
-export const getGroqClient = () => {
+export const getGroqClient = (timeoutMs = DEFAULT_GROQ_TIMEOUT_MS) => {
   if (!config.groqApiKey) {
     throw new AppError(
       "AI Assistant is not configured on the server (missing GROQ_API_KEY)",
@@ -74,7 +97,144 @@ export const getGroqClient = () => {
     );
   }
 
-  return new Groq({ apiKey: config.groqApiKey });
+  return new Groq({ apiKey: config.groqApiKey, timeout: timeoutMs });
+};
+
+/**
+ * Executes a Groq chat completion with shared timeout, retry, and error mapping across AI features.
+ *
+ * @param {Object} params
+ * @param {string} params.systemPrompt
+ * @param {string} params.userPrompt
+ * @param {number} [params.temperature]
+ * @param {number} [params.maxTokens]
+ * @param {string} [params.model]
+ * @param {Groq} [params.client]
+ * @param {number} [params.timeoutMs]
+ * @param {number} [params.maxRetries]
+ * @param {number} [params.baseDelayMs]
+ * @param {(ms: number) => Promise<void>} [params.sleepFn]
+ * @returns {Promise<{ answer: string, model: string }>}
+ */
+export const createGroqCompletion = async ({
+  systemPrompt,
+  userPrompt,
+  temperature = 0.3,
+  maxTokens = 1024,
+  model = config.groqModel || "openai/gpt-oss-120b",
+  client,
+  timeoutMs = DEFAULT_GROQ_TIMEOUT_MS,
+  maxRetries = DEFAULT_GROQ_MAX_RETRIES,
+  baseDelayMs = DEFAULT_GROQ_RETRY_DELAY_MS,
+  sleepFn = defaultSleep,
+}) => {
+  const groq = client || getGroqClient(timeoutMs);
+  const attemptsAllowed = Math.max(0, maxRetries);
+
+  for (let attempt = 0; attempt <= attemptsAllowed; attempt += 1) {
+    let timeoutId;
+    try {
+      const requestPromise = groq.chat.completions.create({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        temperature,
+        max_tokens: maxTokens,
+      });
+
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+          const timeoutErr = new Error(`Groq request timed out after ${timeoutMs}ms`);
+          timeoutErr.name = "APIConnectionTimeoutError";
+          timeoutErr.status = 504;
+          reject(timeoutErr);
+        }, timeoutMs);
+      });
+
+      const completion = await Promise.race([requestPromise, timeoutPromise]);
+      clearTimeout(timeoutId);
+
+      const answer = completion.choices?.[0]?.message?.content?.trim() || "";
+
+      if (!answer) {
+        const emptyErr = new AppError("AI provider returned an empty response", 502);
+        emptyErr.upstreamStatus = 502;
+        throw emptyErr;
+      }
+
+      return { answer, model };
+    } catch (err) {
+      clearTimeout(timeoutId);
+
+      if (err instanceof AppError) {
+        throw err;
+      }
+
+      if (attempt < attemptsAllowed && isRetryableGroqError(err)) {
+        const backoffMs = baseDelayMs * Math.pow(2, attempt);
+        await sleepFn(backoffMs);
+        continue;
+      }
+
+      const status = err.status || err.statusCode;
+      const message = err.message || "Unknown provider error";
+      const isTimeout =
+        status === 504 ||
+        err?.name === "APIConnectionTimeoutError" ||
+        err?.name === "AbortError" ||
+        /timed? ?out|timeout/i.test(message);
+
+      if (isTimeout) {
+        const appErr = new AppError(
+          "Groq AI request timed out. Please try again.",
+          503
+        );
+        appErr.upstreamStatus = 504;
+        throw appErr;
+      }
+
+      if (status === 429) {
+        const appErr = new AppError(
+          "Groq API rate limit exceeded. Please wait a moment before trying again.",
+          429
+        );
+        appErr.upstreamStatus = 429;
+        throw appErr;
+      }
+
+      if (status === 401 || status === 403) {
+        const appErr = new AppError(
+          "AI provider authentication failed. Please verify the server configuration.",
+          503
+        );
+        appErr.upstreamStatus = status;
+        throw appErr;
+      }
+
+      if (status === 400) {
+        const appErr = new AppError(`Invalid request sent to AI provider: ${message}`, 400);
+        appErr.upstreamStatus = 400;
+        throw appErr;
+      }
+
+      if (status >= 500 && status < 600) {
+        const appErr = new AppError(
+          "AI provider service is currently unavailable. Please try again later.",
+          503
+        );
+        appErr.upstreamStatus = status;
+        throw appErr;
+      }
+
+      const appErr = new AppError(`AI Assistant query failed: ${message}`, 502);
+      appErr.upstreamStatus = status || 502;
+      throw appErr;
+    }
+  }
+
+  throw new AppError("AI provider failed after retries", 502);
 };
 
 /**
@@ -92,71 +252,23 @@ export const processAiQuery = async (
   { action, level, text },
   options = {}
 ) => {
-  const client = options.client || getGroqClient();
-  const model = config.groqModel || "openai/gpt-oss-120b";
-
   const systemPrompt = buildSystemPrompt(action, level);
   const userPrompt = buildUserPrompt(action, level, text);
 
-  try {
-    const completion = await client.chat.completions.create({
-      model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt },
-      ],
-      temperature: 0.3,
-      max_tokens: 1024,
-    });
+  const { answer, model } = await createGroqCompletion({
+    systemPrompt,
+    userPrompt,
+    temperature: 0.3,
+    maxTokens: 1024,
+    client: options.client,
+  });
 
-    const answer = completion.choices?.[0]?.message?.content?.trim() || "";
-
-    if (!answer) {
-      throw new AppError("AI provider returned an empty response", 502);
-    }
-
-    return {
-      answer,
-      action,
-      level,
-      model,
-    };
-  } catch (err) {
-    if (err instanceof AppError) {
-      throw err;
-    }
-
-    // Handle Groq SDK specific errors
-    const status = err.status || err.statusCode;
-    const message = err.message || "Unknown provider error";
-
-    if (status === 429) {
-      throw new AppError(
-        "Groq API rate limit exceeded. Please wait a moment before trying again.",
-        429
-      );
-    }
-
-    if (status === 401 || status === 403) {
-      throw new AppError(
-        "AI provider authentication failed. Please verify the server configuration.",
-        503
-      );
-    }
-
-    if (status === 400) {
-      throw new AppError(`Invalid request sent to AI provider: ${message}`, 400);
-    }
-
-    if (status >= 500 && status < 600) {
-      throw new AppError(
-        "AI provider service is currently unavailable. Please try again later.",
-        503
-      );
-    }
-
-    throw new AppError(`AI Assistant query failed: ${message}`, 500);
-  }
+  return {
+    answer,
+    action,
+    level,
+    model,
+  };
 };
 
 const aiService = {
