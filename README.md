@@ -1,6 +1,15 @@
 # ReadAble
 
-ReadAble is an AI-powered, accessibility-focused web application for reading and studying PDF documents. Long technical documents, dense typography, and unfamiliar terminology create high visual and cognitive load; ReadAble addresses this by combining AI passage explanations (`Explain`, `Summarize`, `Define`), document-wide RAG chat with page citations, a customizable dual-mode PDF/text reader, browser text-to-speech, distraction-free focus mode, highlights and notes, reading progress tracking, and reading streak and daily goal analytics in one interface.
+**An AI- and RAG-powered, accessibility-first PDF reading and study workspace.**
+
+Long technical papers, dense layouts, and unfamiliar terminology create high visual and cognitive friction. **ReadAble** transforms passive PDF reading into an accessible, interactive study experience by combining **Retrieval-Augmented Generation (RAG) document chat with clickable page citations**, **context-aware AI passage explanations**, **dyslexia-friendly typography and browser text-to-speech**, **distraction-free focus mode**, and **persistent reading analytics** inside a single full-stack web application.
+
+## Why ReadAble?
+
+- **RAG-Grounded Comprehension over Generic AI:** Ask questions across an entire PDF using Retrieval-Augmented Generation (RAG) backed by Gemini embeddings and `pgvector` semantic search with page-level citations, or highlight any passage for tailored `Explain`, `Summarize`, and `Define` responses in `Simple` or `Technical` mode.
+- **Built for Visual & Cognitive Accessibility:** Switch seamlessly between rendered PDF pages and a customizable text reader with `OpenDyslexic`/`Lexend` fonts, adjustable spacing, high-contrast/cream/dark themes, and chunked browser read-aloud (`window.speechSynthesis`).
+- **Focused, Measurable Study Sessions:** Stay engaged with a minimalist Focus Mode (with an optional Pomodoro timer), automatic resume-reading progress, color-coded highlights, page-linked notes, and timezone-aware daily goals and streaks.
+- **Production-Grade Architecture:** Enforces strict per-user document isolation, JWT-authenticated PDF streaming (`Cache-Control: private, no-store`), hybrid local/private-Blob storage, and PostgreSQL persistence across restarts.
 
 ## Live Demo
 
@@ -14,26 +23,26 @@ The production setup runs the React frontend on **Vercel**, the Express API on *
 
 ## Features
 
-### Document Management & PDF Processing
-- **PDF Upload & Deduplication:** Upload `.pdf` files (defaults to 10 MB, configurable via `MAX_UPLOAD_MB`) with server-side `%PDF-` validation and SHA-256 content hashing to prevent duplicate entries.
-- **Library Management:** List, rename, search, and delete uploaded documents per authenticated user.
-- **Protected PDF Streaming:** Streams PDF files through JWT-authenticated backend endpoints (`/api/documents/:id/stream`) with ownership verification and `Cache-Control: private, no-store`.
-- **Page-by-Page Text Extraction:** Extracts and normalizes text into structured pages and paragraphs (`pdfjs-dist`) in the background and caches results in PostgreSQL.
+### Document Management & Secure PDF Pipeline
+- **Validated PDF Upload & Deduplication:** Upload `.pdf` files (10 MB default, configurable via `MAX_UPLOAD_MB`) with server-side `%PDF-` header validation and SHA-256 content hashing to prevent duplicate storage.
+- **Personal Document Library:** Organize, search, rename, and remove uploaded PDFs with strict per-user data isolation.
+- **Authenticated PDF Streaming:** Streams raw PDF bytes exclusively through JWT-protected backend routes (`/api/documents/:id/stream`) with ownership checks and `Cache-Control: private, no-store` headers.
+- **Background Text Extraction:** Extracts and normalizes text page-by-page (`pdfjs-dist`) into clean paragraphs and caches structured content in PostgreSQL.
 
-### Reader, Annotations & Study Tools
-- **Dual-Mode Reader:** Switch between rendered PDF pages (`react-pdf`) and extracted distraction-free text view.
-- **Reading Progress & Resume Reading:** Automatically saves the current and furthest page so documents reopen where you left off; supports bookmarking and history views.
-- **Highlights & Notes:** Create red or yellow text highlights on pages and write page-linked notes with debounced autosave in a horizontally resizable right sidebar.
-- **Focus Mode:** Minimizes surrounding chrome while reading and includes an optional Pomodoro timer (`25` min focus / `5` min break) with pause, resume, and reset controls.
-- **AI Reading Assistant:** Query selected passages using Groq (`EXPLAIN`, `SUMMARIZE`, or `DEFINE`) at either a `SIMPLE` or `TECHNICAL` explanation level.
-- **Chat with PDF (RAG):** Ask natural-language questions across all pages of an uploaded PDF; retrieves relevant chunks via `pgvector`, answers strictly from document context with Groq, and provides clickable `Page X` citations.
+### Interactive Reader, AI & Study Tools
+- **Dual-Mode Reader:** Toggle smoothly between the rendered PDF canvas (`react-pdf`) and a distraction-free, customizable text view.
+- **Automatic Resume Reading & Bookmarks:** Tracks both current and furthest pages read so every document reopens exactly where you left off, alongside recent history and bookmarks.
+- **Inline Highlights & Page-Linked Notes:** Annotate pages with color-coded highlights and maintain page-anchored notes with debounced autosave inside a horizontally resizable sidebar.
+- **Distraction-Free Focus Mode:** Strips away surrounding navigation during deep reading sessions and includes an optional Pomodoro timer (`25` min focus / `5` min break) with pause, resume, and reset controls.
+- **Context-Aware AI Assistant:** Select any passage to trigger Groq-powered `EXPLAIN`, `SUMMARIZE`, or `DEFINE` queries tailored to either a `SIMPLE` or `TECHNICAL` reading level.
+- **Retrieval-Augmented PDF Chat (RAG):** Ask natural-language questions across multi-page documents; embeds queries with Gemini, retrieves top semantic chunks via `pgvector` cosine search, generates RAG-grounded answers strictly from document context with Groq, and provides clickable `Page X` source pills that jump straight to the referenced page.
 
-### Accessibility, Customization & Tracking
-- **Typography & Contrast Controls:** Switch between `OpenDyslexic`, `Lexend`, `Inter`, and system fonts; adjust text size, zoom, line spacing, high-contrast or cream themes, and reduced motion.
-- **Light & Dark Mode:** Synchronized theme toggle across the Dashboard and Settings page, persisted per user.
-- **Read Aloud (Text-to-Speech):** Browser-based speech synthesis (`window.speechSynthesis`) with voice selection, rate and pitch controls, chunked long-page playback, and optional auto-read.
-- **Search, Goals & Reading Streaks:** Case-insensitive global document search (`Ctrl + K`), daily reading goal configuration, consecutive-day streak tracking, weekly completion indicators, and idle-aware reading time logging.
-- **Account & Privacy Controls:** Registration and login via email or phone, profile updates, password changes, JSON user data export, reading history clearing, and permanent account deletion.
+### Accessibility, Personalization & Progress Analytics
+- **Dyslexia-Friendly Typography & Themes:** Choose between `OpenDyslexic`, `Lexend`, `Inter`, and system fonts; fine-tune text size, zoom, line spacing, high-contrast/cream palettes, and reduced-motion preferences.
+- **Synchronized Light & Dark Mode:** Toggle themes directly from the Dashboard or Settings page with instant UI synchronization and user preference persistence.
+- **Chunked Read Aloud (Text-to-Speech):** Built-in browser speech synthesis (`window.speechSynthesis`) supporting voice selection, speed and pitch tuning, ordered playback across long pages, and optional auto-read.
+- **Instant Global Search & Goal Tracking:** Locate documents quickly via case-insensitive global search (`Ctrl + K`), set daily reading goals, and monitor consecutive-day streaks and weekly completion with idle-aware time logging.
+- **Complete Account & Data Controls:** Register and sign in using email or phone, manage profile credentials, export personal reading data as JSON, clear reading history, or permanently delete accounts.
 
 ---
 
