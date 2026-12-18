@@ -1,6 +1,6 @@
 # ReadAble
 
-ReadAble is an AI-powered, accessibility-focused web application for reading and studying PDF documents. Long technical documents, dense typography, and unfamiliar terminology create high visual and cognitive load; ReadAble addresses this by combining AI-assisted passage explanations, a customizable dual-mode PDF/text reader, browser text-to-speech, distraction-free focus mode, highlights and notes, and reading progress tracking in one interface.
+ReadAble is an AI-powered, accessibility-focused web application for reading and studying PDF documents. Long technical documents, dense typography, and unfamiliar terminology create high visual and cognitive load; ReadAble addresses this by combining AI passage explanations (`Explain`, `Summarize`, `Define`), document-wide RAG chat with page citations, a customizable dual-mode PDF/text reader, browser text-to-speech, distraction-free focus mode, highlights and notes, reading progress tracking, and reading streak and daily goal analytics in one interface.
 
 ## Live Demo
 
@@ -26,6 +26,7 @@ The production setup runs the React frontend on **Vercel**, the Express API on *
 - **Highlights & Notes:** Create red or yellow text highlights on pages and write page-linked notes with debounced autosave in a horizontally resizable right sidebar.
 - **Focus Mode:** Minimizes surrounding chrome while reading and includes an optional Pomodoro timer (`25` min focus / `5` min break) with pause, resume, and reset controls.
 - **AI Reading Assistant:** Query selected passages using Groq (`EXPLAIN`, `SUMMARIZE`, or `DEFINE`) at either a `SIMPLE` or `TECHNICAL` explanation level.
+- **Chat with PDF (RAG):** Ask natural-language questions across all pages of an uploaded PDF; retrieves relevant chunks via `pgvector`, answers strictly from document context with Groq, and provides clickable `Page X` citations.
 
 ### Accessibility, Customization & Tracking
 - **Typography & Contrast Controls:** Switch between `OpenDyslexic`, `Lexend`, `Inter`, and system fonts; adjust text size, zoom, line spacing, high-contrast or cream themes, and reduced motion.
@@ -48,11 +49,11 @@ Application screenshots are not yet committed to the repository. Screenshots of 
 | :--- | :--- |
 | **Frontend** | React 19, TypeScript, Vite 8, TanStack Router (`@tanstack/react-router`, `@tanstack/router-plugin`), Tailwind CSS v4, Axios, Lucide React, `react-pdf`, `oxlint` |
 | **Backend** | Node.js (ESM), Express 5, Multer (in-memory upload), `cors`, `dotenv` |
-| **Database & ORM** | PostgreSQL 16 (local via Docker Compose) / Neon PostgreSQL (production), Prisma (`@prisma/client`, `prisma`) |
+| **Database & ORM** | PostgreSQL + `pgvector` (Neon in production; Neon dev branch or `pgvector` Docker image locally), Prisma (`@prisma/client`, `prisma`) |
 | **Authentication** | JSON Web Tokens (`jsonwebtoken`), `bcryptjs` |
 | **PDF & Storage** | `pdfjs-dist` (extraction & rendering), Node `crypto` (SHA-256), `LocalStorageProvider` (`backend/uploads/documents/` in dev), Private Vercel Blob (`@vercel/blob` in production) |
-| **AI Integration** | Groq SDK (`groq-sdk`, default model `openai/gpt-oss-120b`) |
-| **Deployment** | Vercel (frontend & private Blob storage), Render (backend API), Neon (PostgreSQL) |
+| **AI & Embeddings** | Groq SDK (`groq-sdk`, answer generation & passage explanations), Google Gemini API (`gemini-embedding-001`, 768-dim embeddings with `pgvector`; pluggable HF fallback) |
+| **Deployment** | Vercel (frontend & private Blob storage), Render (backend API), Neon (PostgreSQL + `pgvector`) |
 
 ---
 
@@ -62,24 +63,30 @@ Application screenshots are not yet committed to the repository. Screenshots of 
 flowchart LR
     User["Browser (React + Vite + TanStack Router)"] -->|HTTPS + JWT Bearer| API["Express 5 API (Render)"]
     User -->|PDF.js + Web Speech API| User
-    API -->|Prisma ORM| DB["PostgreSQL (Neon / Docker)"]
+    API -->|Prisma ORM + pgvector| DB["PostgreSQL (Neon / pgvector)"]
     API -->|Local Dev| Disk["Local Disk (backend/uploads/)"]
     API -->|Production| Blob["Private Vercel Blob (@vercel/blob)"]
-    API -->|AI Query Service| Groq["Groq API"]
+    API -->|Embeddings| Gemini["Google Gemini (gemini-embedding-001)"]
+    API -->|Answers & Explain| Groq["Groq API"]
 ```
 
-1. **Client (`frontend/`):** Authenticates users via `/api/auth/*`, stores the JWT in `localStorage` (`readable_token`), and attaches `Authorization: Bearer <token>` to Axios requests and PDF.js `fetch` streaming requests. Extracted text views, highlights, notes, TTS playback, and reader preferences are managed in the browser and synced with the backend.
-2. **Server (`backend/`):** Verifies JWTs via `authenticate` middleware, accepts in-memory PDF uploads with Multer (bounded by `MAX_UPLOAD_MB`), saves PDFs through `storageService` (local disk in development, private Vercel Blob in production), stores the resulting `fileUrl`, extracted pages, vector chunks, and reading streak/goal statistics (`UserReadingGoal` & `DailyReadingActivity`) in PostgreSQL via Prisma, extracts page text asynchronously via `pdfjs-dist`, and forwards AI/RAG queries to Groq.
+1. **Client (`frontend/`):** Authenticates users via `/api/auth/*`, stores the JWT in `localStorage` (`readable_token`), and attaches `Authorization: Bearer <token>` to Axios requests and PDF.js `fetch` streaming requests. Extracted text views, highlights, notes, AI chat, TTS playback, and reader preferences are managed in the browser and synced with the backend.
+2. **Server (`backend/`):** Verifies JWTs via `authenticate` middleware, accepts in-memory PDF uploads with Multer (bounded by `MAX_UPLOAD_MB`), saves PDFs through `storageService` (local disk in development, private Vercel Blob in production), stores `fileUrl`, extracted pages, `pgvector` chunks (`DocumentChunk`), and reading streak/goal statistics (`UserReadingGoal` & `DailyReadingActivity`) in PostgreSQL via Prisma, extracts page text and RAG embeddings asynchronously in the background, and forwards passage explain and RAG chat queries to Groq.
 
 ### Storage & Protected Streaming
 - **Hybrid Storage (`STORAGE_PROVIDER`):** Uses `LocalStorageProvider` (`backend/uploads/documents/`, auto-created and gitignored) when `STORAGE_PROVIDER=local` or when unset outside production, and `VercelBlobStorageProvider` (`@vercel/blob`, `access: "private"`) when `STORAGE_PROVIDER=blob` or `NODE_ENV=production`.
 - **Protected `/api/documents/:id/stream` Flow:** Every stream request passes through JWT `authenticate` middleware, verifies that the document belongs to `req.user.id` (`documentService.getDocumentById`), checks file existence in the active storage provider, and pipes the PDF bytes back with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff` so private Blob URLs are never exposed directly to the browser.
 
 ### RAG Architecture (Chat with PDF)
-- **Indexing Flow:** After PDF upload and page-by-page extraction (`DocumentPage`), background indexing splits each page into ~300–350 token (~1,350 character) chunks with ~50 tokens (~200 characters) overlap without crossing page boundaries. Chunks are embedded in small batches with rate-limit backoff and stored in PostgreSQL `DocumentChunk` (`vector(768)` with an HNSW cosine index). `Document.ragStatus` (`PENDING` / `READY` / `FAILED`) plus computed `ragState` (`INDEXING` vs `NEEDS_INDEX` for legacy unindexed docs) keep the UI responsive, and upload/extraction still succeed if embedding fails.
-- **Retrieval & Grounded Chat Flow:** `POST /api/documents/:id/chat` verifies JWT + document ownership, enforces a `1000`-character question limit and per-user rate limit (`15` req/min), embeds the question with the same model, retrieves the top 5 chunks filtered by **both `documentId` and `userId`**, and prompts Groq strictly from those passages (`"I could not find this in the document."` fallback). Answers return clickable `Page X` citations that jump straight to that page in the reader.
-- **Embedding Providers & `768` Dimension:** Set `EMBEDDING_PROVIDER` to `"gemini"` (recommended, default `gemini-embedding-001` with `outputDimensionality = 768`, `RETRIEVAL_DOCUMENT` for chunks, `RETRIEVAL_QUERY` for questions, and L2 normalization in code) or `"huggingface"` (optional fallback). Free-tier rate limits are respected via small batches (~10 chunks/request), short inter-batch delays, and exponential backoff on `429`/5xx.
-- **Re-indexing Rule:** Vectors from different embedding models or dimensions cannot be compared. Whenever you change the embedding provider or model, existing documents must be re-indexed (`POST /api/documents/:id/rag/reindex` in the Chat tab, or `node scripts/reindex-rag.js` inside `backend/`) — both delete a document's old chunks before creating new ones.
+- **Indexing Flow:** After PDF upload and page-by-page text extraction (`DocumentPage`), background indexing splits each page into ~300–350 token (~1,350 character) chunks with ~50 tokens (~200 characters) overlap without crossing page boundaries. Chunks are embedded in small batches with rate-limit backoff and L2-normalized before being stored in PostgreSQL `DocumentChunk` (`vector(768)` with an HNSW cosine index). Upload and extraction still succeed if embedding fails.
+- **Indexing States:** `Document.ragStatus` (`PENDING` / `READY` / `FAILED`) and computed `ragState` tell the reader UI the exact state:
+  - `INDEXING`: Background extraction or embedding is currently running (UI polls status until completion).
+  - `NEEDS_INDEX`: Existing/legacy document that has not been indexed yet (shows a **Re-index Document** button instead of spinning forever).
+  - `READY`: Vector chunks are stored and chat is enabled.
+  - `FAILED`: Indexing failed (`ragError` holds the reason; user can retry via **Re-index Document**).
+- **Retrieval & Grounded Chat Flow:** `POST /api/documents/:id/chat` verifies JWT + document ownership, enforces a `1000`-character question limit and per-user rate limit (`15` req/min), embeds the question using the same model (`RETRIEVAL_QUERY`), runs a top-5 `pgvector` cosine similarity search filtered strictly by **both `documentId` and `userId`**, and sends those passages to Groq with a strict context-only prompt (`"I could not find this in the document."` fallback). Answers include clickable `Page X` citations that jump straight to that page in the PDF viewer.
+- **Embedding Providers & `768` Dimension:** Uses `EMBEDDING_PROVIDER="gemini"` (`gemini-embedding-001` with `outputDimensionality = 768`, `RETRIEVAL_DOCUMENT` for chunks, `RETRIEVAL_QUERY` for questions, and L2 normalization in code) or `"huggingface"` behind a pluggable provider interface. Free-tier rate limits are respected via small batches, short inter-batch delays, and exponential backoff retries.
+- **Re-indexing Rule:** Vectors from different embedding models or dimensions cannot be compared. Whenever you change `EMBEDDING_PROVIDER` or the embedding model, existing documents must be re-indexed (`POST /api/documents/:id/rag/reindex` via the **Re-index Document** button, or `node scripts/reindex-rag.js` inside `backend/`) — both delete a document's old chunks before creating new ones.
 
 ---
 
@@ -112,12 +119,13 @@ Read-Able/
 │   │   └── server.js                # Database connection and HTTP server entry point
 │   ├── tests/                       # Node built-in test runner suites (node:test)
 │   ├── .env.example
+│   ├── nodemon.json                 # Watches only src/ so uploads/ or runtime writes never restart dev server
 │   └── package.json
 ├── frontend/
 │   ├── public/                      # Static icons
 │   ├── src/
 │   │   ├── assets/                  # Logos and static assets
-│   │   ├── components/              # Dashboard, PDFReader, SettingsPage, Navbar, Footer, Preferences
+│   │   ├── components/              # Dashboard, PDFReader, RagChatPanel, SettingsPage, Navbar, Footer, Preferences
 │   │   ├── lib/                     # Axios API client, settings/TTS helpers, reading session hook
 │   │   ├── routes/                  # TanStack file-based routes
 │   │   ├── main.tsx                 # Router initialization and app mount
@@ -128,7 +136,7 @@ Read-Able/
 │   └── vite.config.ts               # Vite, Tailwind, and TanStack Router plugin config
 ├── scripts/
 │   └── generate-demo-pdf.mjs        # Helper script to generate a sample demo PDF
-├── docker-compose.yml               # Local PostgreSQL 16 service on port 5433
+├── docker-compose.yml               # Local PostgreSQL service on port 5433 (use pgvector image or Neon dev branch for RAG)
 ├── LICENSE                          # MIT License
 └── README.md
 ```
@@ -140,7 +148,7 @@ Read-Able/
 ### Prerequisites
 - **Node.js:** `>= 20.19`
 - **npm**
-- **Docker** (recommended for local PostgreSQL via `docker-compose.yml`) or a local PostgreSQL 16 instance
+- **PostgreSQL with `pgvector`:** `pgvector` is required locally for RAG vector migrations (`CREATE EXTENSION IF NOT EXISTS vector;`). Use either a **Neon development branch** (recommended, `pgvector` pre-installed) or a local Docker container running `pgvector/pgvector:pg16` (the default `docker-compose.yml` uses vanilla `postgres:16`, which does not bundle `pgvector`).
 
 ### 1. Clone the repository
 ```bash
@@ -172,12 +180,8 @@ Copy-Item .env.example .env
 
 *(Optional for local dev)* In `frontend/`, Vite automatically proxies `/api` requests to `http://localhost:3001`, so `frontend/.env` is not needed locally unless overriding the backend URL.
 
-### 4. Start the local database and apply Prisma migrations
-From the repository root, start the PostgreSQL container (runs on port `5433` matching `backend/.env.example`):
-
-```bash
-docker compose up -d
-```
+### 4. Set up the database with `pgvector` and apply Prisma migrations
+Point `DATABASE_URL` (pooled) and `DIRECT_URL` (direct) in `backend/.env` to either a **Neon dev branch** or a local PostgreSQL instance with `pgvector` installed (if using `docker-compose.yml`, switch its image to `pgvector/pgvector:pg16` before `docker compose up -d`).
 
 Then generate the Prisma Client and apply existing migrations from `backend/`:
 
@@ -188,7 +192,7 @@ npx prisma migrate deploy
 ```
 
 ### 5. Run the application
-Start the backend server (from `backend/`):
+Start the backend server (from `backend/`; configured via `backend/nodemon.json` to watch only `src/` and ignore `data/**`, `uploads/**`, and `node_modules/**`):
 ```bash
 npm run dev
 ```
@@ -232,6 +236,8 @@ Do not commit `.env` files or real credentials. Create local `.env` files from t
 | `APP_TIMEZONE` | Leave empty (uses local date) | `Asia/Kolkata` (recommended) | Optional IANA timezone for reading streak & daily goal day boundaries (prevents UTC midnight drift on Render) |
 
 Optional backend overrides: `JWT_EXPIRES_IN` (default `7d`), `BCRYPT_SALT_ROUNDS` (default `12`), `PORT` (default `3001`), and `GROQ_MODEL` (default `openai/gpt-oss-120b`).
+
+> **Important:** Keep backend API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `BLOB_READ_WRITE_TOKEN`) and database URLs strictly on Render, **never** in Vercel frontend environment variables.
 
 ### Frontend (`frontend/.env` — based on `frontend/.env.example`)
 
@@ -299,24 +305,27 @@ All protected routes require `Authorization: Bearer <token>`.
 
 ## Deployment
 
-1. **Database (Neon PostgreSQL):** Create a Neon project and copy both the pooled connection string (`-pooler`) for `DATABASE_URL` and the direct connection string for `DIRECT_URL`.
-2. **File Storage (Vercel Blob — Private):** Create a **private** Blob store in Vercel and copy its `BLOB_READ_WRITE_TOKEN` for Render.
+1. **Database (Neon PostgreSQL):** Create a Neon project and copy both the pooled connection string (`-pooler`) for `DATABASE_URL` and the direct connection string for `DIRECT_URL`. (Keep a snapshot/backup branch of production before deploying schema updates.)
+2. **File Storage (Vercel Blob — Private):** Create a **private** Blob store in Vercel and copy its token (`BLOB_READ_WRITE_TOKEN`) for Render.
 3. **Backend (Render):**
    - Root directory: `backend`
    - Build command: `npm install` (`postinstall` runs `prisma generate`)
-   - Start command: `npm run start:prod` (`npx prisma migrate deploy && node src/server.js`)
-   - Required env vars: `NODE_ENV=production`, `STORAGE_PROVIDER=blob`, `BLOB_READ_WRITE_TOKEN`, `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, `CORS_ORIGIN`, `GROQ_API_KEY`, and optional `MAX_UPLOAD_MB` (e.g. `10`)
-   - If running migrations manually against Neon from local `backend/`, run `npx prisma migrate deploy` with the Neon URLs configured.
+   - Start command: `npm run start:prod` (automatically runs `npx prisma migrate deploy && node src/server.js`)
+   - Required env vars: `NODE_ENV=production`, `STORAGE_PROVIDER=blob`, `BLOB_READ_WRITE_TOKEN`, `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, `CORS_ORIGIN`, `GROQ_API_KEY`, `EMBEDDING_PROVIDER=gemini`, `GEMINI_API_KEY`, `APP_TIMEZONE=Asia/Kolkata`, and optional `MAX_UPLOAD_MB` (e.g. `10`) / `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`
 4. **Frontend (Vercel):**
    - Root directory: `frontend`
    - Build command: `npm run build` (`npm run generate:routes && tsc -b && vite build`)
    - Output directory: `dist`
    - Client-side route fallback handled via `frontend/vercel.json`
-   - Required env var: `VITE_API_URL` pointing to the Render backend `/api` URL
+   - Production env var: `VITE_API_URL` pointing to the Render backend `/api` URL
+5. **Re-index Existing Documents (after RAG deployment or model changes):**
+   - Documents uploaded before RAG deployment appear in the **`NEEDS_INDEX`** state. Open any PDF -> **`💬 Chat`** tab -> click **Re-index Document**, or run `node scripts/reindex-rag.js` once inside `backend/` against your database.
 
-### Known Limitations
-- **Render Free Plan Sleep / Cold Starts:** Render free-tier web services spin down after periods of inactivity, so the first request after idle time experiences cold-start delay.
-- **PDF Upload Size Limit:** Multer buffers uploaded PDFs in memory before persisting them, so uploads are capped server-side via `MAX_UPLOAD_MB` (default `10` MB) to stay within Render memory limits.
+### Privacy & Limitations
+- **Gemini Free Tier Privacy:** Uploaded document chunks sent to the Google Gemini API free tier (`gemini-embedding-001`) may be used by Google to improve its products; **do not upload sensitive, confidential, or private documents**.
+- **Free-Tier Rate Limits (Gemini & Groq):** Free API plans enforce per-minute/daily request quotas, which can temporarily slow down batch PDF indexing or throttle rapid Q&A requests (`429` retry-after).
+- **Render Free Plan Sleep / Cold Starts:** Render free-tier web services spin down when idle, causing a brief wake-up delay on the first request.
+- **PDF Upload Size Limit:** Multer buffers uploaded PDFs in memory before saving them, so uploads are capped server-side via `MAX_UPLOAD_MB` (default `10` MB) to stay within Render memory limits.
 
 ---
 
